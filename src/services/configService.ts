@@ -11,6 +11,7 @@ import {
   getBridge,
   getDashboard,
   getBaseToken,
+  getBaseName,
   isWorkspaceAvailable,
   selectBase,
 } from './appContext';
@@ -455,8 +456,11 @@ export async function saveConfig(data: PluginData): Promise<SaveResult> {
             const inBase = new Set(metas.map((t) => t.id));
             const outsiders = allIds.filter((id) => !inBase.has(id));
             if (outsiders.length > 0) {
+              const baseName = getBaseName();
               throw new Error(
-                `以下数据表不属于已选择的多维表格（${outsiders.join('、')}），请重新选择数据源后配置`
+                `以下数据表不属于当前数据源多维表格${baseName ? `「${baseName}」` : ''}（${outsiders.join('、')}）。` +
+                  `这些表很可能属于另一个多维表格 —— 如果你刚切换了数据源，请重新选择主表/子表；` +
+                  `否则请重新选择正确的数据源后再配置`
               );
             }
           } catch (ve) {

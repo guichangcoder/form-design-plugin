@@ -93,7 +93,7 @@ function PluginHeader({
 }
 
 export default function App() {
-  const { data, loading, load, save } = useForms();
+  const { data, setData, loading, load, save } = useForms();
   // 保存成功后展示「添加到应用模式」引导卡（仅侧边栏模式需要）
   const [showAppHint, setShowAppHint] = useState(false);
   // 宿主上下文：dashboard（应用模式仪表盘页面）/ bridge（普通侧边栏扩展）
@@ -794,6 +794,13 @@ export default function App() {
   const handleBaseChange = (token: string, _name: string) => {
     setBaseToken(token);
     setPreviewDraft(null);
+    /**
+     * 🔴 换数据源后必须清空旧配置：旧配置里的主表/子表/源表都是**旧 base** 的表，
+     *   换到新 base 后这些 tableId 在新 base 里不存在 → 保存时跨 base 强校验报
+     *   「以下数据表不属于已选择的多维表格」。不清空的话用户会在「改了数据源、
+     *   但表还是旧的」的坑里反复失败（2026-11-02 实测）。
+     */
+    setData(null);
   };
 
   const handleEditForm = (form: FormPluginConfig | null) => {
