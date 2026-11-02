@@ -42,6 +42,7 @@ import {
   noteSubmittedValues,
 } from '../src/services/uniqueCheck';
 import { classifySdkError } from '../src/utils/permError';
+import { canUseSharedStorageFallback } from '../src/services/configService';
 import {
   describeOptionError,
   shouldSuppressRefDiagnosis,
@@ -6662,6 +6663,47 @@ async function run() {
         selectBaseForTest(null);
         invalidateTableRecords();
       }
+    }
+  }
+
+  // —— F42g：生产环境 dashboard 宿主「配置为空」时不得回退 bridge/localStorage ——
+  // 踩过的坑（2026-11-02 用户实测，决定性根因）：
+  //   「别的电脑正常、某台电脑报错」——同一份已发布产物，差异只在该电脑本地状态。
+  //   根因有二，叠加生效：
+  //     ① SDK 的 IBase 接口没有 getBaseId 方法 → getBaseId() 恒返回空串
+  //        → isForeignConfig / loadSavedPayload 里所有 baseId 隔离判断恒为「放行」，
+  //          跨多维表格隔离全线失效；
+  //     ② 生产环境 loadConfig 在 dashboard.getConfig() 返回空（全新应用，正常）后，
+  //        没有 return null，而是继续回退 bridge → localStorage，把「同一 origin 下
+  //        其他多维表格」残留的旧配置读进来预填 → 保存时跨 base 校验报
+  //        「以下数据表不属于已选择的多维表格」。
+  //  修法：canUseSharedStorageFallback('dashboard', 非dev) === false → 生产环境
+  //    dashboard 宿主空配置直接 return null；侧边栏/ dev 仍允许回退。
+  {
+    // 四种组合的判定必须精确
+    check('F42g ★★★ 生产 dashboard 宿主 → 禁止回退 bridge/localStorage（空=全新应用）',
+      canUseSharedStorageFallback('dashboard', false) === false, null);
+    check('F42g ★★ dev(localhost) dashboard → 允许回退（F5 后配置可能丢失，需备份恢复）',
+      canUseSharedStorageFallback('dashboard', true) === true, null);
+    check('F42g ★★ 侧边栏/扩展(bridge)宿主 → 生产也允许回退（配置本就存 bridge/localStorage）',
+      canUseSharedStorageFallback('bridge', false) === true, null);
+    check('F42g ★★ 侧边栏 + dev → 允许回退',
+      canUseSharedStorageFallback('bridge', true) === true, null);
+
+    // 结构性保障：loadConfig 里必须真实调用该判定，且「禁止回退」时直接 return null，
+    // 而不是定义了纯函数却没在 loadConfig 接上（本项目多次「函数写了、调用点没接」）。
+    {
+      const fs = await import('node:fs');
+      const src = fs
+        .readFileSync(new URL('../src/services/configService.ts', import.meta.url), 'utf8')
+        .replace(/\/\*[\s\S]*?\*\//g, '')
+        .replace(/^\s*\/\/.*$/gm, '');
+      const loadStart = src.indexOf('export async function loadConfig');
+      const loadBody = loadStart >= 0 ? src.slice(loadStart, loadStart + 7000) : '';
+      check('F42g ★★★ loadConfig 真实调用 canUseSharedStorageFallback（不是死函数）',
+        loadBody.includes("canUseSharedStorageFallback('dashboard'"), null);
+      check('F42g ★★★ loadConfig 里 getConfig 空分支与 catch 分支都 return null（防半成品）',
+        (loadBody.match(/canUseSharedStorageFallback\('dashboard'/g) || []).length >= 2, null);
     }
   }
 

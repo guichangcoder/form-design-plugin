@@ -222,6 +222,32 @@ function isLocalDevHost(): boolean {
 }
 
 /**
+ * 判断「配置加载是否允许回退到 bridge / localStorage」—— 纯函数，供回归测试真实调用。
+ *
+ * 🔴 生产环境的 dashboard 宿主，配置的**唯一权威来源**是 dashboard.getConfig()
+ *   （存在宿主 KV，按应用实例隔离，持久可靠）。getConfig 返回空 = 这是一个全新
+ *   应用、尚未配置 —— 必须让调用方 `return null`，让用户从头配置，**绝不能回退
+ *   bridge/localStorage**。
+ *
+ *   为什么：localStorage 按插件 origin 共享、跨所有多维表格不隔离。一旦回退，
+ *   会把「同一台电脑上、其他多维表格」之前保存的配置串进这个新应用 → 预填旧表 →
+ *   保存时跨 base 校验报「以下数据表不属于已选择的多维表格」。
+ *   这正是「别的电脑正常、某台电脑报错」的根因 —— 报错那台电脑 localStorage
+ *   里残留了旧多维表格的配置，而 baseId 隔离又因 SDK 无 getBaseId 方法而整体失效，
+ *   防不住（见 getBaseId 上方注释）。
+ *
+ * 允许回退的两种情况：
+ *   · 侧边栏 / 扩展（bridge 宿主）：配置本就靠 bridge/localStorage 存，必须回退；
+ *   · dev 本地（localhost）：宿主 widget 配置可能在 F5 后丢失，允许回退以便调试。
+ */
+export function canUseSharedStorageFallback(
+  hostContext: HostContext,
+  isLocalDev: boolean
+): boolean {
+  return hostContext !== 'dashboard' || isLocalDev;
+}
+
+/**
  * 校验配置是否属于另一个多维表格（跨 base 脏配置）。
  * 规则：配置没写 baseId（旧版）→ 放行兼容；当前环境拿不到 baseId → 放行；
  * 否则 baseId 不一致即视为脏配置，调用方应丢弃（返回 null），绝不写回宿主。
@@ -318,6 +344,13 @@ export async function loadConfig(): Promise<PluginData | null> {
         console.log(`[config] loadConfig 完成（${source}），耗时 ${Math.round(performance.now() - startedAt)}ms`);
         return result;
       }
+      // ★ getConfig 返回空。生产环境 = 全新应用尚未配置 → 直接 return null，
+      //   绝不回退 bridge/localStorage（见 canUseSharedStorageFallback 注释）。
+      //   dev 环境才允许从 base 备份恢复（tryRestoreFromBaseBackup 内部也再次校验 dev）。
+      if (!canUseSharedStorageFallback('dashboard', isLocalDevHost())) {
+        console.warn('[config] dashboard.getConfig 返回空（全新应用），生产环境不回退 bridge/localStorage');
+        return null;
+      }
       // ★ dev 模式宿主配置可能在 F5 后丢失（getConfig 返回空）。从 base 备份捞回并写回宿主，
       //   否则宿主会一直弹「配置数据发生变更，请重新配置」。
       console.warn('[config] dashboard.getConfig 返回空，尝试从 base 备份恢复');
@@ -328,7 +361,12 @@ export async function loadConfig(): Promise<PluginData | null> {
         return restored;
       }
     } catch (e) {
-      console.warn('[config] dashboard.getConfig 失败，回退 bridge/localStorage:', e);
+      console.warn('[config] dashboard.getConfig 失败:', e);
+      // ★ 生产环境下 getConfig 失败也不回退 bridge/localStorage：拿不到权威配置就
+      //   如实当作「未配置」处理，避免把别的多维表格的残留配置串进来。
+      if (!canUseSharedStorageFallback('dashboard', isLocalDevHost())) {
+        return null;
+      }
       const restored = await tryRestoreFromBaseBackup();
       if (restored) {
         source = 'dashboard';
