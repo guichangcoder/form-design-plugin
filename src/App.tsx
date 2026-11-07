@@ -5,6 +5,7 @@ import { dashboard, DashboardState } from '@lark-base-open/js-sdk';
 import { useForms } from './hooks/useForms';
 import { ConfigPanel } from './components/ConfigPanel';
 import { FormRenderer } from './components/FormRenderer';
+import { RecordEditShell } from './components/RecordEdit';
 import { FormManager } from './components/FormManager';
 import { FormPicker } from './components/FormPicker';
 import { AddToAppHint } from './components/AddToAppHint';
@@ -19,13 +20,11 @@ import {
   isHostConfigState,
   normalizeDashboardState,
   HostContext,
-  repairDashboardConfigFromLastSave,
 } from './services/configService';
 import { getBase, getBaseToken, getBaseStrict, getDeclaredBaseToken, getDashboard, isWorkspaceAvailable, diagnoseAppContext, selectBase, AUTO_REBIND_MAX, BASE_READY_RETRY_MS, getTableStrict} from './services/appContext';
 import { runRebindWithRetry } from './utils/rebindRetry';
 import { getFieldMetaList } from './services/baseService';
 import { collectDeclaredTableIds, buildDataConditions } from './utils/dataConditions';
-import { serializeConfig } from './services/configSize';
 import {
   collectBlockedTables,
   describeBlockedTables,
@@ -35,6 +34,7 @@ import {
 } from './utils/scopeCheck';
 import { findStaleConfiguredField, describeStaleHit } from './utils/metaStale';
 import { draftMountKey, resolveDashFormId } from './utils/configDraft';
+import { ConfigTransferBar } from './components/ConfigPanel/ConfigTransferBar';
 import { probeHost, probeOneLine } from './services/probe';
 import { exportDiagnosticBundle } from './services/diagExport';
 
@@ -147,8 +147,6 @@ export default function App() {
   const [activeFormId, setActiveFormId] = useState<string | null>(null);
   const inited = useRef(false);
   const bootMeasured = useRef(false);
-  // dev 模式下宿主配置可能未被稳定持久化；View 态只尝试重放一次
-  const repairAttempted = useRef(false);
   const [repairDiag, setRepairDiag] = useState<string>('');
   // View 态数据源可访问性自检：结论（空串 = 没问题）
   const scopeCheckDone = useRef(false);
@@ -159,14 +157,26 @@ export default function App() {
   const [baseToken, setBaseToken] = useState<string>(() => getBaseToken());
   // 配置态「左预览」的实时草稿（ConfigPanel.onDraftChange 喂入）
   const [previewDraft, setPreviewDraft] = useState<FormPluginConfig | null>(null);
+  /**
+   * 侧边栏「编辑单份表单」态的实时草稿（体积条 / 导出需要拿到**用户正在编辑的**内容，
+   * 而不是上次保存的旧对象）。与 previewDraft 分开：两者生命周期不同、可能同时存在。
+   */
+  const [editDraft, setEditDraft] = useState<FormPluginConfig | null>(null);
   // P1-5：监听到底表结构变化后置位，暂停提交直到用户重新载入
   const [metaStale, setMetaStale] = useState(false);
   // data 的最新引用（onDataChange 回调里要用，避免闭包过期）
   const dataRef = useRef<PluginData | null>(null);
   dataRef.current = data;
-  // dashboard View 态可能在首次 load 后再走一次配置重放；期间保持 loading 屏，
-  // 避免把“尚未读取完成”误报成“配置数据发生变更”。
-  const [repairing, setRepairing] = useState(context === 'dashboard');
+  /**
+   * 🔴 `repairing` 现在是**恒 false**（2026-11-06）。
+   *
+   * 它原本初始化为 `context === 'dashboard'`，靠「View 态自动重放配置」那个
+   * effect 在跑完后 `setRepairing(false)` 解除。那个 effect 已被删除
+   * （它会在 localhost 下把旧快照覆盖回宿主，是「刷新后退回首次配置」的嫌疑人），
+   * 若继续保留 `useState(true)`，dashboard 会**永久卡在「加载中…」**。
+   * 加载态本来就由 useForms 的 `loading` 负责，这里保留 state 只为兼容下面的渲染分支。
+   */
+  const [repairing] = useState(false);
 
   // dashboard 宿主状态（轮询同步，飞书切换配置/预览时通知插件重渲染）
   const [dashState, setDashState] = useState<DashboardState | undefined>(undefined);
@@ -221,7 +231,9 @@ export default function App() {
   }, [context, dashState]);
 
   useEffect(() => {
-    if (context !== 'dashboard' || inConfig) setRepairing(false);
+    if (context !== 'dashboard' || inConfig) {
+      /* 原先这里 setRepairing(false)；repairing 恒 false 后无需再操作 */
+    }
   }, [context, inConfig]);
 
   useEffect(() => {
@@ -551,9 +563,31 @@ export default function App() {
           console.warn('[scopeCheck] dataConditions 不是「主表+baseToken」正确形态，自动重建…');
           try {
             const rebuilt = buildDataConditions(data.forms ?? [], mainTableId, curTok);
-            const thin = serializeConfig(data);
-            await (getDashboard() as any).saveConfig({ dataConditions: rebuilt, customConfig: thin });
-            console.log('[scopeCheck] 已重写 dataConditions =', rebuilt);
+            /**
+             * 🔴🔴 只重写 `dataConditions`，`customConfig` 必须**原样回传宿主当前值**
+             *      （2026-11-06 整改 P0-3）。
+             *
+             * 原实现写的是 `customConfig: serializeConfig(data)` —— `data` 是**本次渲染**
+             * 的内存快照。它本意只想补 dataConditions，却顺带把整份配置重写了一遍：
+             * 只要此刻 `data` 是旧对象（或用户刚在配置态保存了新配置、View 态尚未重新
+             * 加载），这一步就会把新配置**覆盖回旧版**。
+             * 这是「配置保存了、刷新后又退回第一次的配置」的直接成因而非猜测。
+             *
+             * 现在的语义：dataConditions 归我修（宿主可能丢），customConfig 归宿主
+             * （我刚从 getConfig 读到的就是权威值）—— 谁的字段谁负责，绝不复写。
+             */
+            const hostCustomConfig = cfg?.customConfig;
+            if (hostCustomConfig == null) {
+              console.warn(
+                '[scopeCheck] 宿主当前没有 customConfig，跳过自动重建（只补声明不补配置，避免用内存快照覆盖）'
+              );
+              return;
+            }
+            await (getDashboard() as any).saveConfig({
+              dataConditions: rebuilt,
+              customConfig: hostCustomConfig,
+            });
+            console.log('[scopeCheck] 已重写 dataConditions =', rebuilt, '（customConfig 原样保留，未覆盖）');
             setScopeIssue('');
             // ★ 等宿主消化这次声明写入，再做可访问性探测（写完立刻读会读到旧快照）。
             await new Promise((r) => setTimeout(r, 800));
@@ -645,42 +679,11 @@ export default function App() {
     };
   }, [context, inConfig, loading, data]);
 
-  // View 态自动修复（dev 模式）：F5 刷新后宿主 widget 配置可能丢失，导致弹
-  // 「配置数据发生变更，请重新配置」。这里用最近一次成功保存的 payload 原样重放写回宿主，
-  // 最多 2 轮（每轮内部再试 3 次），兜底宿主写入时序抖动。
-  useEffect(() => {
-    if (context !== 'dashboard' || loading || inConfig || repairAttempted.current) return;
-    repairAttempted.current = true;
-    setRepairing(true);
-    let alive = true;
-    (async () => {
-      let lastReason = '';
-      for (let round = 0; round < 2 && alive; round += 1) {
-        const r = await repairDashboardConfigFromLastSave();
-        if (!alive) return;
-        if (r.repaired) {
-          setRepairDiag(`🔁 已自动重放保存配置（${r.reason}）`);
-          // 等宿主消化写入，再读回
-          await new Promise((res) => setTimeout(res, 700));
-          if (!alive) return;
-          await load();
-          break;
-        }
-        lastReason = r.detail?.lastErr
-          ? `${r.reason}｜宿主报错: ${r.detail.lastErr}`
-          : r.reason;
-      }
-      if (alive) {
-        if (lastReason && !lastReason.startsWith('replayed')) {
-          setRepairDiag(`autoRepair: ${lastReason}`);
-        }
-        setRepairing(false);
-      }
-    })();
-    return () => {
-      alive = false;
-    };
-  }, [context, loading, inConfig, load]);
+  // View 态自动修复（dev 重放）已删除：见 configService.ts 里
+  // 「⛔ 已删除：repairDashboardConfigFromLastSave」的说明。
+  // 它在 localhost 下**无条件**把 localStorage 旧快照重放回宿主，
+  // 会把第二次保存的新配置覆盖成第一次的 —— 正是「刷新后退回首次配置」的嫌疑人。
+  // 保存正确性改由 configService 的「保存后自校验」保证（写入 ≡ 读回才报成功）。
 
   /** 保存单个表单（新建或更新），合并进多表单数据 */
   const handleSaveForm = async (form: FormPluginConfig) => {
@@ -703,7 +706,6 @@ export default function App() {
     };
     try {
       const r = await save(next);
-      repairAttempted.current = false;
       // dashboard 宿主：saveConfig resolve 后，宿主应该已经（异步）把 widget 插入画布
       // 并把 state 从 Config → View。读一次 state，把这个"接受信号"暴露给用户看。
       // 同时把"序列化字节数 / 10240 上限"打到诊断条上 —— 这是上次 [page-service]
@@ -790,6 +792,25 @@ export default function App() {
     }
   };
 
+  /**
+   * 导入配置：把解析好的整份配置交给**既有的保存通路**落地。
+   *
+   * 🔴 刻意不新建保存路径 —— 走 `save()`（= configService.saveConfig）自动获得：
+   *   ① 10240 字节硬上限拦截；② 跨 Base 强校验；③ 写入后回读自校验（写≡读才报成功）。
+   *   若在这里自己写一份「导入专用保存」，就会绕过这三道闸门，出现
+   *   「导入显示成功、宿主里其实是旧配置」这类最难查的问题。
+   *
+   * baseToken 用当前已选数据源，保持与页面上的配置同源（导入文件里的 baseToken 不覆盖它：
+   * 用户可能就是把 A 表的配置导进 B 表，此时应以当前数据源为准）。
+   */
+  const handleImportConfig = async (imported: PluginData): Promise<void> => {
+    await save({
+      forms: imported.forms,
+      defaultFormId: imported.defaultFormId,
+      baseToken: baseToken || imported.baseToken || undefined,
+    });
+  };
+
   /** 应用模式：切换数据源多维表格（P0-1）。ConfigPanel 以 baseToken 为 key 自动重挂载清空旧草稿 */
   const handleBaseChange = (token: string, _name: string) => {
     setBaseToken(token);
@@ -854,6 +875,7 @@ export default function App() {
     );
   }
 
+  // repairing 恒为 false（见上方说明）；保留分支是为了将来若引入真正的「加载中」占位可复用。
   if (repairing) {
     return (
       <div>
@@ -1131,6 +1153,21 @@ export default function App() {
                 onCancel={() => {
                   /* dashboard 配置态取消由宿主处理，插件侧无需操作 */
                 }}
+                /**
+                 * 体积条 + 导入导出。放在这里而不是面板内部：
+                 * 面板只管「编辑这一份」，而体积是**整份配置**的概念（保存为全量覆盖），
+                 * 需要知道页面上其余表单，这个信息只有 App 层有。
+                 * 草稿优先用 previewDraft（用户正在改的内容），未抛上来时回退到已保存的配置。
+                 */
+                headerExtra={
+                  <ConfigTransferBar
+                    draftForm={(previewDraft ?? dashConfigInitial) as FormPluginConfig}
+                    allForms={data?.forms ?? []}
+                    defaultFormId={dashFormId ?? undefined}
+                    baseToken={baseToken}
+                    onImport={handleImportConfig}
+                  />
+                }
               />
             </div>
           </div>
@@ -1158,6 +1195,17 @@ export default function App() {
               setEditorTarget(null);
               setInner('list');
             }}
+            /* 侧边栏编辑态也接草稿回调：体积条要显示**用户正在改的**内容，不能只算已保存的旧对象 */
+            onDraftChange={setEditDraft}
+            headerExtra={
+              <ConfigTransferBar
+                draftForm={editDraft ?? editorTarget}
+                allForms={data?.forms ?? []}
+                defaultFormId={data?.defaultFormId}
+                baseToken={baseToken}
+                onImport={handleImportConfig}
+              />
+            }
           />
         )}
 
@@ -1171,7 +1219,7 @@ export default function App() {
         )}
 
         {showDirect && directForm && (
-          <FormRenderer
+          <RecordEditShell
             config={directForm}
             onBackToConfig={handleBack}
             metaStale={metaStale}
@@ -1181,7 +1229,7 @@ export default function App() {
         )}
 
         {showFill && activeForm && (
-          <FormRenderer
+          <RecordEditShell
             config={activeForm}
             onBackToConfig={handleBack}
             metaStale={metaStale}
@@ -1273,18 +1321,16 @@ export default function App() {
             <button
               type="button"
               onClick={async () => {
-                setRepairDiag('手动触发修复中…');
-                const r = await repairDashboardConfigFromLastSave();
-                setRepairDiag(
-                  r.repaired
-                    ? `🔁 已重放（${r.reason}）`
-                    : `autoRepair: ${
-                        (r as any).detail?.lastErr
-                          ? `${r.reason}｜宿主报错: ${(r as any).detail.lastErr}`
-                          : r.reason
-                      }`
-                );
+                /**
+                 * ★ 只做「重新读取」，不再重放任何本地快照。
+                 * 原先这里调 repairDashboardConfigFromLastSave() 把 localStorage
+                 * 里上一次保存的 payload 写回宿主 —— 那会在宿主其实已是最新配置时
+                 * 把它覆盖成旧版（dev 专用的历史补丁，已删除）。
+                 * 现在配置的唯一权威来源是宿主 getConfig()，重读即真相。
+                 */
+                setRepairDiag('正在重新读取宿主配置…');
                 await load();
+                setRepairDiag('已重新读取宿主配置');
               }}
               style={{
                 marginTop: 10,

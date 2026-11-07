@@ -4,9 +4,10 @@ import {
   serializeConfig,
   hydrateConfig,
   estimateConfigBytes,
+  judgeConfigSize,
+  describeSizeOverflow,
 } from './configSize';
 import {
-  getBase,
   getBaseStrict,
   getBridge,
   getDashboard,
@@ -15,7 +16,8 @@ import {
   isWorkspaceAvailable,
   selectBase,
 } from './appContext';
-import { buildDataConditions, buildReplayPayload, collectDeclaredTableIds } from '../utils/dataConditions';
+import { buildDataConditions, collectDeclaredTableIds } from '../utils/dataConditions';
+import { sameContent } from '../utils/stableJson';
 
 /** dev 模式下宿主 widget 配置可能在 F5 后丢失；用飞书 base 做一份持久化备份，
  *  刷新后即使宿主读不到配置，也能从 base 捞回并重新写回宿主。base 不受页面刷新影响。 */
@@ -151,6 +153,43 @@ function isValidData(d: unknown): d is PluginData {
 }
 
 /**
+ * 把宿主读回的 customConfig 解析成「可与写入内容比对」的对象。
+ *
+ * ⚠️ 这里**不做形态校验**：自校验要发现的问题恰恰是「宿主存了但存坏了」，
+ * 若先用 isValidConfig 过滤，坏数据会被判成 null，与「读回为空」混为一谈。
+ * 只要能被 JSON 解析就返回原对象，交给 sameContent 做结构比对。
+ * 返回 null 表示「彻底读不出」（空串 / 无法解析）—— 这本身就是不一致。
+ */
+function parseCustomConfig(cc: unknown): unknown {
+  if (cc == null) return null;
+  let v: unknown = cc;
+  for (let i = 0; i < 2 && typeof v === 'string'; i += 1) {
+    if (!v) return null;
+    try {
+      v = JSON.parse(v);
+    } catch {
+      return null;
+    }
+  }
+  return v ?? null;
+}
+
+/**
+ * 是否为「插件主动判定的失败」（体积超限 / 宿主未接受本次写入）。
+ *
+ * 🔴 这些失败**绝不能**走「降级到 bridge/localStorage」的兜底分支 ——
+ * 那会造成最糟的形态：真实宿主里配置已被丢弃，插件却默默存了一份到本地并报成功，
+ * 用户以为已生效、刷新后却发现还是旧配置（正是本轮要根治的现象）。
+ * 用 message 前缀识别，因为跨函数抛错只能靠这个携带意图（不引入自定义错误类，
+ * 避免与宿主 iframe 之间的结构化克隆出问题）。
+ */
+const DECLARED_FAILURE_PREFIXES = ['保存未被宿主接受：', '配置体积'];
+function isDeclaredFailure(e: unknown): boolean {
+  const msg = String((e as Error)?.message ?? e ?? '');
+  return DECLARED_FAILURE_PREFIXES.some((p) => msg.includes(p));
+}
+
+/**
  * 解析存储值为 PluginData；兼容宿主把 customConfig 返回为 JSON 字符串，
  * 以及旧版单份配置（自动包成 forms[0]）。
  */
@@ -183,24 +222,53 @@ function lsAvailable(): boolean {
 const LS_OK = lsAvailable();
 
 /**
- * 当前多维表格的 baseId（结果缓存）。
- * 用于给配置打上「所属 base」标记：同一插件被部署到多个多维表格时，
- * localStorage / 宿主 KV 等存储是跨 base 共享的（云端部署下所有 base 的 widget
- * 加载同一 origin），不隔离会互相串配置 → 新 widget 预填别的表的配置、
- * dataConditions 指向别的 base 的表 → 宿主校验失败「配置数据发生变更」。
+ * 当前多维表格的**稳定标识**（结果缓存）。
+ *
+ * 用途：给配置打上「所属 base」标记。同一插件被部署到多个多维表格时，
+ * localStorage 是跨 base 共享的（云端部署下所有 base 的 widget 加载同一 origin），
+ * 不隔离会互相串配置 → 新 widget 预填别的表的配置、dataConditions 指向别的 base 的表
+ * → 宿主校验失败「配置数据发生变更」。
+ *
+ * 🔴🔴 2026-11-06 重写：原来调用 `getBase().getBaseId()` —— **SDK 里根本没有这个方法**
+ * （`type IBase = IBaseMessageModule & IBaseApplicationModule`，两者都没有 getBaseId）。
+ * 于是此函数**恒返回空串**，所有依赖它的隔离判断全部「恒放行」：
+ *   · `isForeignConfig()` 恒 false → 跨 base 脏配置永不丢弃；
+ *   · `loadSavedPayload()` 的 `foreign()` 恒 false（该函数已随 dev 重放一并删除）。
+ *
+ * 现在的取法（按可靠性从高到低，逐级回退，全部失败才返回空串）：
+ *   ① `Workspace` 绑定的当前 baseToken（appContext 已记录，运行时最可信）；
+ *   ② `bridge.getBaseToken()` / `getPersonalBaseToken()`（部分宿主提供）；
+ *   ③ 仍取不到 → 返回空串。**空串的语义是「无从判断」而非「属于所有 base」**，
+ *      调用方必须按「无标记 → 放行兼容」处理（见 isForeignConfig 注释），
+ *      而不能把空串当成「匹配任何值」——原实现的缺陷正在于此。
+ *
+ * ⚠️ 不要再写回 `b.getBaseId()`：那是个不存在的方法，看着能用实则永远返回 ''，
+ *   是最典型的「代码写了、看着对、实际零作用」陷阱（本项目已因此踩坑两轮）。
  */
 let baseIdCache: Promise<string> | null = null;
 export function getBaseId(): Promise<string> {
   if (!baseIdCache) {
     baseIdCache = (async () => {
+      // ① 配置声明的数据源 baseToken（应用模式最权威的标识）
       try {
-        const b = getBase() as any;
-        if (b && typeof b.getBaseId === 'function') {
-          return String((await b.getBaseId()) ?? '');
+        const tok = getBaseToken();
+        if (tok) return tok;
+      } catch {
+        /* ignore */
+      }
+      // ② 宿主可能提供的 base 标识接口（不同宿主版本能力不同，逐个探测）
+      try {
+        const br = getBridge() as any;
+        for (const fn of ['getBaseToken', 'getPersonalBaseToken']) {
+          if (br && typeof br[fn] === 'function') {
+            const v = await br[fn]();
+            if (typeof v === 'string' && v) return v;
+          }
         }
       } catch {
-        /* 非 base 宿主或接口不可用 */
+        /* 接口不存在或调用失败：继续往下 */
       }
+      // ③ 无从判断
       return '';
     })();
   }
@@ -470,6 +538,27 @@ export async function saveConfig(data: PluginData): Promise<SaveResult> {
     if (baseToken) thinBase.baseToken = baseToken;
     const thin = thinBase;
     const thinBytes = estimateConfigBytes(thin) || -1;
+    /**
+     * 🔴🔴 10240 字节硬上限**必须显式拦下**（2026-11-06 整改 P0）。
+     *
+     * 原实现只把字节数打进诊断条，从不参与成败判断。宿主持不下这份 payload 时
+     * 直接丢弃，而插件侧因为 saveConfig 没有抛错，依然弹出「✅ 保存成功」——
+     * 用户看到的就是「保存了、也提示成功了，可刷新回去还是旧配置」。
+     *
+     * 这里改为**在写入之前**判定：超限立即抛错，让 UI 如实显示失败原因，
+     * 而不是把一份注定被丢弃的配置交给宿主。
+     */
+    const sizeVerdict = judgeConfigSize(thinBytes);
+    if (sizeVerdict.over) {
+      const msg = describeSizeOverflow(sizeVerdict, data?.forms?.length ?? 0);
+      console.error('[config] 配置体积超过宿主上限，拒绝保存:', sizeVerdict);
+      throw new Error(msg);
+    }
+    if (sizeVerdict.near) {
+      console.warn(
+        `[config] 配置体积已接近宿主上限 10240 B（${sizeVerdict.bytes} B，${sizeVerdict.percent}%），再增加子表/规则很可能超限`
+      );
+    }
     try {
       const firstForm = data?.forms?.find((f) => f?.mainTable?.tableId);
       const mainTableId = firstForm?.mainTable?.tableId;
@@ -616,27 +705,59 @@ export async function saveConfig(data: PluginData): Promise<SaveResult> {
         console.warn('[config] base 备份写入失败（可忽略，非致命）:', be);
       }
 
-      // ★ 最终读回 getConfig（仅做诊断记录，不做成败判断）
+      /**
+       * 🔴🔴 保存后自校验：**写入 = 读回**才允许报成功（2026-11-06 整改 P0）。
+       *
+       * 原实现把读回结果只写进 localStorage 供人查看，**不做比较、不抛错、
+       * 不影响返回值**。于是「宿主丢弃了这次写入」与「保存成功」在界面上完全同形，
+       * 这是「保存了、也提示成功了，可刷新回去还是旧配置」能长期存在的根本原因。
+       *
+       * 现在：把宿主读回的 customConfig 与刚写入的做**归一化结构比对**
+       * （stableStringify，键顺序无关 —— 宿主会重新序列化对象，直接比字符串会误报）。
+       *   · 一致        → 真成功，正常返回；
+       *   · 不一致/读回失败 → 抛错，让 UI 显示「宿主未接受本次配置」。
+       *
+       * ⚠️ 给宿主留出消化时间：saveConfig 是异步落库，读完立刻读可能拿到旧快照。
+       *   先等一小段，再比对；仍不一致才判定失败（避免把时序抖动误判成失败）。
+       */
       let finalReadback: { ok: boolean; ccLen: number; dataConditions: unknown; err?: string } = {
         ok: false,
         ccLen: 0,
         dataConditions: null,
       };
-      try {
-        const cfg: any = await (getDashboard() as any).getConfig();
-        const cc = cfg?.customConfig;
-        const dc: any[] = cfg?.dataConditions ?? [];
-        finalReadback = {
-          ok: true,
-          ccLen: typeof cc === 'string' ? cc.length : cc ? JSON.stringify(cc).length : 0,
-          dataConditions: dc,
-        };
-        console.log('[config] 最终读回 getConfig:', finalReadback);
-      } catch (e) {
-        const msg = String((e as Error)?.message ?? e);
-        finalReadback = { ok: false, ccLen: 0, dataConditions: null, err: msg };
-        console.log('[config] 最终读回 getConfig 失败:', msg);
+      let verified = false;
+      /** 读回并比对一次；返回是否一致 */
+      const readbackMatches = async (): Promise<{ matched: boolean; err?: string }> => {
+        try {
+          const cfg: any = await (getDashboard() as any).getConfig();
+          const cc = cfg?.customConfig;
+          const dc: any[] = cfg?.dataConditions ?? [];
+          finalReadback = {
+            ok: true,
+            ccLen: typeof cc === 'string' ? cc.length : cc ? JSON.stringify(cc).length : 0,
+            dataConditions: dc,
+          };
+          const parsed = parseCustomConfig(cc);
+          const matched = parsed != null && sameContent(parsed, thin);
+          console.log('[config] 保存后校验：宿主读回', finalReadback, '｜结构一致 =', matched);
+          return { matched };
+        } catch (e) {
+          const msg = String((e as Error)?.message ?? e);
+          finalReadback = { ok: false, ccLen: 0, dataConditions: null, err: msg };
+          console.log('[config] 保存后校验：读回 getConfig 失败:', msg);
+          return { matched: false, err: msg };
+        }
+      };
+      // 第一次：立刻读（多数宿主此时已落库，省掉无谓等待）
+      let check = await readbackMatches();
+      verified = check.matched;
+      // 第二次：留消化时间再读，只在第一次不一致时做，避免每次保存都白等
+      if (!verified) {
+        await new Promise((res) => setTimeout(res, 600));
+        check = await readbackMatches();
+        verified = check.matched;
       }
+
       let finalState = saveState;
       try {
         finalState = String((getDashboard() as any).state ?? saveState);
@@ -649,25 +770,51 @@ export async function saveConfig(data: PluginData): Promise<SaveResult> {
           JSON.stringify({
             time: new Date().toISOString(),
             readback: finalReadback,
+            verified,
             reSaved: attempts - 1,
             phaseInfo: attempts > 1 ? `重试${attempts - 1}次后成功` : '单次保存成功',
             saveState,
             finalState,
             expectedTables: dataConditions.length,
+            thinBytes,
           })
         );
       } catch {
         /* ignore */
       }
 
+      /**
+       * 自校验失败 → 明确报错。措辞要能直接指向下一步动作，
+       * 不要只说「保存失败」（用户无法判断该改什么）。
+       */
+      if (!verified) {
+        const why = check.err
+          ? `宿主读回配置时出错：${check.err}`
+          : finalReadback.ccLen === 0
+            ? '宿主读回的 customConfig 为空（配置可能被丢弃）'
+            : `宿主读回的 customConfig 与本次写入不一致（写入 ${thinBytes} B，读回 ${finalReadback.ccLen} B）`;
+        throw new Error(
+          `保存未被宿主接受：${why}。` +
+            `插件已如实报告，不会假装成功。请重试一次；若持续出现，请留意是否配置体积接近 10240 B 上限（本次 ${thinBytes} B）。`
+        );
+      }
+
       const parts: string[] = [];
       if (thinBytes >= 0) parts.push(`序列化后 ${thinBytes} B`);
       if (attempts > 1) parts.push(`重试${attempts - 1}次后成功`);
       parts.push(`state:${saveState}→${finalState}`);
+      parts.push('已读回校验');
       return { storage: 'dashboard', warning: parts.join(' · ') };
     } catch (e) {
       const errMsg = (e as Error)?.message ?? String(e);
       console.error('[config] dashboard.saveConfig 失败，完整错误:', e);
+      /**
+       * ★ 自校验失败、体积超限这两类是我们**主动判定**的失败，必须原样上抛，
+       *   绝不能被下面「宿主 API 不可用 → 降级 bridge/localStorage」的分支吞掉。
+       *   否则会出现最糟的形态：真实宿主里配置被丢弃，插件却默默存到 localStorage
+       *   并报「保存成功」，用户以为已发布、实际宿主里还是旧配置。
+       */
+      if (isDeclaredFailure(e)) throw e;
       // 不根据 import.meta.env.DEV 静默回退 —— 用户可能通过 dev server 地址
       // 加载到真实仪表盘宿主中（此时 DEV=true 但确实有真实宿主）。
       // 统一抛出错误，由 UI 层展示给用户；仅在明确无宿主 API 时才降级。
@@ -723,98 +870,25 @@ export async function saveConfig(data: PluginData): Promise<SaveResult> {
 }
 
 /**
- * dev 模式修复：飞书 dev 插件的 dashboard 配置有时只在会话层生效，
- * 刷新/重新进入 View 后宿主读不到稳定持久化数据，于是显示
- * 「配置数据发生变更」。这里用最近一次真实保存的 thin payload 做一次重放。
+ * ⛔ 已删除：`repairDashboardConfigFromLastSave()` / `loadSavedPayload()`
+ *    （2026-11-06 配置持久化整改，用户明确同意删除）
  *
- * 只允许 localhost 触发，并且只在宿主 dataConditions/customConfig 与上次保存
- * 不一致时才写；避免影响生产环境或覆盖用户在宿主侧主动调整的数据源。
+ * 它们原本是 dev 专用补丁：F5 后宿主 widget 配置「可能」丢失时，
+ * 把 localStorage 里的 `__plugin_last_save_payload__` **原样重放**回宿主。
+ *
+ * 为什么必须删（它反而是「刷新后配置退回旧版」的嫌疑人）：
+ *   ① 触发条件极宽 —— 只要 localhost + dashboard + View 态就无条件重放，
+ *      **不比对宿主当前配置是否真的丢失**。于是「第二次保存成功、宿主里是新配置」
+ *      也会被这份快照覆盖回旧版，表现为「改了配置、刷新后又回到第一次的配置」。
+ *   ② 它自称有 baseId 隔离防跨表污染，但 `getBaseId()` 依赖 SDK 的
+ *      `IBase.getBaseId()` —— 该接口在 SDK 里**不存在**，恒返回空串，
+ *      所有 `foreign()` 判定恒为「放行」，隔离形同虚设。
+ *   ③ 生产环境本来就不走它（`isLocalDevHost()` 为 false），删除对线上零影响，
+ *      只消除 dev 环境里「本地测试行为与线上不一致」这个最大干扰项。
+ *
+ * 现在保存的正确性由**保存后自校验**保证（写入 ≡ 读回才报成功），
+ * 宿主真丢配置时会如实报错，不再需要「猜着重放」。
  */
-export async function repairDashboardConfigFromLastSave(
-  maxAttempts = 3
-): Promise<{ repaired: boolean; reason: string; detail?: Record<string, unknown> }> {
-  if (!isLocalDevHost()) return { repaired: false, reason: 'not-local-dev' };
-  if (!isDashboardHost()) return { repaired: false, reason: 'not-dashboard' };
-
-  const saved = await loadSavedPayload();
-  const savedDc = saved?.payload?.dataConditions ?? saved?.dataConditions;
-  const customConfig = saved?.customConfig;
-  if (!savedDc || !customConfig) {
-    return { repaired: false, reason: 'no-replay-payload' };
-  }
-
-  // 🔴 关键：不能原样重放 localStorage 里的 dataConditions。
-  // 那份 payload 是「上一次保存那一刻」的快照，可能早于声明逻辑的升级；
-  // 原样重放会把「已扩大的声明集」缩回旧版 → 源表再次读不到。
-  // 详见 utils/dataConditions.ts 的 buildReplayPayload 注释。
-  const replay = buildReplayPayload(savedDc, customConfig, getBaseToken());
-  const dataConditions = replay.dataConditions;
-  const dcUpgraded = replay.upgraded;
-  if (dcUpgraded) {
-    console.log(
-      '[config] 重放前按当前配置重建 dataConditions（' + replay.reason + '）：',
-      '旧 =', (savedDc as any[]).map((d: any) => d.tableId),
-      '→ 新 =', dataConditions.map((d: any) => d.tableId)
-    );
-  }
-
-  // ★ 关键改动：不再先调 getConfig 判断"是否一致"。错误态下 getConfig 可能抛错/返回空，
-  // 反而让重放分支走不到。直接把上次成功保存的 payload 原样重放（幂等），带重试应对时序抖动。
-  let lastErr = '';
-  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-    try {
-      const success = await (getDashboard() as any).saveConfig({ dataConditions, customConfig });
-      if (success !== false) {
-        return {
-          repaired: true,
-          reason: `replayed-attempt-${attempt}${dcUpgraded ? '（声明集已升级）' : ''}`,
-          detail: { dataConditions, dcUpgraded },
-        };
-      }
-      lastErr = 'saveConfig returned false';
-    } catch (e) {
-      lastErr = String((e as Error)?.message ?? e);
-    }
-    await new Promise((r) => setTimeout(r, 400));
-  }
-  return { repaired: false, reason: 'repair-failed-after-retries', detail: { lastErr } };
-}
-
-/** 读取最近一次保存的 payload：先 localStorage，再 base 备份。
- *  ★ base 隔离：两路来源都必须校验 baseId —— localStorage 按插件域名存储
- *  （云端部署下跨所有多维表格共享），不校验会把别的 base 的配置重放到当前 base，
- *  导致「在 B 表配置后，A 表的 widget 也坏了」这类跨表污染。 */
-async function loadSavedPayload(): Promise<any> {
-  const currentBaseId = await getBaseId();
-  const foreign = (v: any) => !!v?.baseId && !!currentBaseId && v.baseId !== currentBaseId;
-  try {
-    const raw = localStorage.getItem('__plugin_last_save_payload__');
-    if (raw) {
-      const o = JSON.parse(raw);
-      if (o?.customConfig) {
-        if (foreign(o)) {
-          console.warn('[config] 跳过其他多维表格的重放 payload（baseId 不匹配）');
-        } else {
-          return o;
-        }
-      }
-    }
-  } catch {
-    /* ignore */
-  }
-  try {
-    const b = await getBridge().getData(BACKUP_KEY);
-    if (b) {
-      const obj = typeof b === 'string' ? JSON.parse(b) : b;
-      if (obj?.customConfig && !foreign(obj)) {
-        return { customConfig: obj.customConfig, payload: { dataConditions: obj.dataConditions } };
-      }
-    }
-  } catch {
-    /* ignore */
-  }
-  return null;
-}
 
 /** dev 模式宿主配置丢失时，从 base 备份捞回并写回宿主。
  *  ★ 仅限本地开发环境：生产环境宿主 KV 持久可靠，getConfig 为空就意味着

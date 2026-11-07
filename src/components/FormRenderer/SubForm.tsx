@@ -32,6 +32,15 @@ interface Props {
   preview?: boolean;
   /** ★ 全表单值作用域（仅当有字段配置了 formRef 时才下传） */
   formScope?: FormScope | null;
+  /**
+   * ★ 记录编辑态（提交后修改）：
+   * - true → **禁止删除行**（删除是不可逆操作，用户明确要求不允许）；
+   * - false/undefined → 沿用原有行为（新建表单允许删行）。
+   * 新增行是否允许由 `allowAddRows` 单独控制。
+   */
+  lockRows?: boolean;
+  /** 是否允许新增行（undefined = 沿用 sub.allowMultiple 的原语义） */
+  allowAddRows?: boolean;
 }
 
 /**
@@ -48,11 +57,31 @@ export const SubForm = React.memo(function SubForm(props: Props) {
   return <SubFormVertical {...props} />;
 });
 
-function SubFormVertical({ sub, rows, onChange, cond, errors, uniqueState, onFieldBlur, preview, formScope }: Props) {
+function SubFormVertical({
+  sub,
+  rows,
+  onChange,
+  cond,
+  errors,
+  uniqueState,
+  onFieldBlur,
+  preview,
+  formScope,
+  lockRows,
+  allowAddRows,
+}: Props) {
   const updateRow = (idx: number, fieldId: string, v: unknown) =>
     onChange(rows.map((r, i) => (i === idx ? applyRowFieldChange(sub.fields, r, fieldId, v) : r)));
 
+  /** 新增行：记录编辑态由 allowAddRows 决定，新建态沿用 sub.allowMultiple */
+  const canAdd =
+    typeof allowAddRows === 'boolean' ? allowAddRows : sub.allowMultiple;
+
   const addRow = () => {
+    if (!canAdd) {
+      toast('当前状态下不允许新增行', 'warning');
+      return;
+    }
     if (!canAppendRow(sub.maxRows, rows.length)) {
       toast(`最多添加 ${sub.maxRows} 条`, 'warning');
       return;
@@ -60,7 +89,18 @@ function SubFormVertical({ sub, rows, onChange, cond, errors, uniqueState, onFie
     onChange(appendRow(rows, sub.fields));
   };
 
-  const removeRow = (idx: number) => onChange(removeRowAt(rows, idx));
+  /**
+   * ★ 删除行：记录编辑态一律禁止。
+   * 这是刻意的硬约束 —— 用户在插件里删掉的子记录会真的从数据表消失，
+   * 而编辑场景没有「撤销」通道。需要删明细请到多维表格里操作。
+   */
+  const removeRow = (idx: number) => {
+    if (lockRows) {
+      toast('编辑已有记录时不允许删除明细，如需删除请到多维表格中操作', 'warning');
+      return;
+    }
+    onChange(removeRowAt(rows, idx));
+  };
 
   // 仅排除「指向主表的关联字段」本身（提交逻辑自动注入主表 recordId，hydrate 时也会从
   // sub.fields 剔除）；其他关联字段照常渲染为记录选择器，供用户从目标表挑选记录。
@@ -76,7 +116,12 @@ function SubFormVertical({ sub, rows, onChange, cond, errors, uniqueState, onFie
         <div key={idx} className="sub-row">
           <div className="sub-row-head">
             <span className="row-num">第 {idx + 1} 条</span>
-            {sub.allowMultiple && rows.length > 1 && (
+            {/*
+              删除按钮：
+              - 记录编辑态（lockRows）**不渲染**，避免用户误点后才发现删了真实数据；
+              - 新建态保持原样（allowMultiple 且多于一行时才显示）。
+            */}
+            {!lockRows && sub.allowMultiple && rows.length > 1 && (
               <Button
                 theme="borderless"
                 type="danger"
@@ -124,7 +169,7 @@ function SubFormVertical({ sub, rows, onChange, cond, errors, uniqueState, onFie
           })}
         </div>
       ))}
-      {sub.allowMultiple && (
+      {canAdd && (
         <Button className="add-row-btn" icon={<IconPlus />} onClick={addRow}>
           添加一行
         </Button>

@@ -13,12 +13,19 @@
  * 体积估算：30 字段单选列全配置 × 30 个 options → 单表约 10-15KB
  *          瘦身后单表约 2-3KB（每个字段只留几个用户决策字段：visible/required/label/placeholder/defaultValue/readonly/order）
  */
-import { FieldConfig, FormPluginConfig, PluginData, SubTableConfig } from '../types';
+import { FieldConfig, FormPluginConfig, PluginData, RecordEditConfig, SubTableConfig } from '../types';
 import {
   FieldMetaLite,
   getFieldMetaList,
   getTableMetaList,
 } from './baseService';
+/**
+ * 🔴 列表显示字段的上限**只有这一份定义源**在 recordListDisplay.ts，
+ *    这里 import 而不是写 3 —— 反序列化截断值若与渲染/配置端不一致，
+ *    就会出现「配置端能选 3 个、刷新后只剩 2 个」的静默丢失。
+ *    configSize.ts 本来就被回归测试直接 import，不引入额外依赖。
+ */
+import { MAX_LIST_DETAIL_FIELDS } from '../utils/recordListDisplay';
 
 /** 需要被剥离的运行时可重取字段（瘦身：保存前从 FieldConfig 上删掉） */
 const STRIP_FIELDS: ReadonlyArray<keyof FieldConfig> = [
@@ -26,6 +33,7 @@ const STRIP_FIELDS: ReadonlyArray<keyof FieldConfig> = [
   'fieldType',     // 来自 base field.getType()
   'options',       // 来自 base field.getProperty(Select).options
   'linkTableId',   // 来自 base field.getProperty(Link).tableId
+  'isPrimary',     // ★ 来自 base fieldMeta.isPrimary（主字段标记，保存时剥离、读回时补全）
 ] as const;
 
 /** 单个字段的"用户决策"字段（保留） */
@@ -80,6 +88,52 @@ function untrimField(stub: any): FieldConfig {
     dateAutoFill: stub.dateAutoFill,
     defaultToCurrentUser: stub.defaultToCurrentUser,
   };
+}
+
+/**
+ * 序列化「提交后可编辑」配置。
+ *
+ * 全部字段都是用户决策（没有可重取的元数据），因此整体保留；
+ * 这里只做「剔除 undefined / 空数组」的瘦身，避免把空壳写进 10240 字节预算。
+ *
+ * 注意：**不要**在这里剥离字段 ID（summaryFieldIds / statusFieldId 等）——
+ * 它们是多维表格里的稳定 ID，无法从别处反推出来。
+ */
+function serializeRecordEdit(cfg: RecordEditConfig): Record<string, unknown> {
+  const out: Record<string, unknown> = { enabled: !!cfg.enabled };
+  const filter = cfg.filter;
+  if (filter) {
+    const f: Record<string, unknown> = {};
+    if (filter.mineOnly === false) f.mineOnly = false; // 缺省 true，只在显式关闭时存
+    const conds = (filter.conditions ?? []).filter((c) => c && c.fieldId);
+    if (conds.length > 0) {
+      f.conditions = conds.map((c) => ({
+        fieldId: c.fieldId,
+        operator: c.operator,
+        ...(c.value !== undefined ? { value: c.value } : {}),
+      }));
+    }
+    if (Object.keys(f).length > 0) out.filter = f;
+  }
+  if (cfg.summaryFieldIds?.length) out.summaryFieldIds = [...cfg.summaryFieldIds];
+  if (cfg.sortFieldId) out.sortFieldId = cfg.sortFieldId;
+  if (cfg.statusFieldId) out.statusFieldId = cfg.statusFieldId;
+  if (cfg.editableStatusValues?.length) out.editableStatusValues = [...cfg.editableStatusValues];
+  /**
+   * 🔴🔴 `allowAddRows` 是**三态**语义，必须能存 false（2026-11-06 整改）。
+   *
+   * 原实现 `if (cfg.allowAddRows) out.allowAddRows = true;` 只能存 true：
+   * 用户关掉「允许新增行」→ false 被序列化丢弃 → 宿主里压根没有这个键 →
+   * 读取侧 `if (raw?.allowAddRows)` 同样只能读到 true →
+   * 界面上 `checked={cfg.allowAddRows !== false}`（缺省＝开）于是**刷新即恢复开启**。
+   * 实测证据：往返探测输出 `LOST ✗ recordEdit.allowAddRows=false`。
+   *
+   * 正确做法与同函数里的 `mineOnly` 保持一致：**只在用户显式选了 false 时才存 false**，
+   * true / undefined 都不落盘（缺省即 true），既省字节又保证语义可区分。
+   */
+  if (cfg.allowAddRows === false) out.allowAddRows = false;
+  if (cfg.readonlyHint) out.readonlyHint = cfg.readonlyHint;
+  return out;
 }
 
 /**
@@ -144,6 +198,12 @@ export function serializeConfig(data: PluginData): any {
           fieldIds: a.fieldIds,
         })),
       })),
+      /**
+       * ★ 提交后可编辑（2026-11-04）：全部是用户决策，无法从 base 重取，必须整体保留。
+       *   漏登记 → 管理员保存成功、发布后「我的记录」入口静默消失（本项目已踩过同类坑两次）。
+       *   体积很小（字段 ID 数组 + 布尔 + 可选条件），对 10240 字节上限无压力。
+       */
+      ...(form.recordEdit ? { recordEdit: serializeRecordEdit(form.recordEdit) } : {}),
     })),
     defaultFormId: data.defaultFormId,
     // ★ 应用模式数据源标记：baseToken 必须随配置持久化（View 态据此用
@@ -166,6 +226,107 @@ export function estimateConfigBytes(data: PluginData): number {
   } catch {
     return -1;
   }
+}
+
+/**
+ * 飞书仪表盘 widget 的 `addonConfig` **硬上限**（字节）。
+ * 超限时宿主直接拒绝创建/更新：`[page-service] create widget failed:
+ * addonConfig exceeded maximum length limit [10240]`，且**没有友好的用户提示**。
+ */
+export const ADDON_CONFIG_LIMIT = 10240;
+
+/** 字节预算判定结果（供诊断与 UI 提示使用） */
+export interface ConfigSizeVerdict {
+  /** 是否超限（超限必须拒绝保存，而不是交给宿主静默丢弃） */
+  over: boolean;
+  /** 是否逼近上限（≥80%，值得在诊断条上提醒） */
+  near: boolean;
+  bytes: number;
+  limit: number;
+  /** 占上限的百分比（0~100+，便于直接展示） */
+  percent: number;
+}
+
+/**
+ * 判定瘦身后的配置是否还在 10240 字节预算内 —— 纯函数，供回归测试真实调用。
+ *
+ * 🔴 为什么必须显式拦（2026-11-06 整改）：
+ * 原实现只把字节数打进了诊断条，从不参与成败判断。宿主持不下这份 payload 时
+ * 直接丢弃，而插件侧因为 `saveConfig` 没有抛错，依然弹出「✅ 保存成功」——
+ * 用户看到的就是「保存了、也提示成功了，可刷新回去还是旧配置」。
+ * 实测梯度：20 字段+1 子表 = 5386 B（53%）；30 字段+2 子表 = 8859 B（86%）；
+ * 40 字段+3 子表+8 规则 = 12577 B（123%，已超）；3 份表单 = 13228 B（超）。
+ *
+ * @param bytes estimateConfigBytes 的结果；负数（估算失败）视为不超限，不阻断保存。
+ */
+export function judgeConfigSize(
+  bytes: number,
+  limit: number = ADDON_CONFIG_LIMIT
+): ConfigSizeVerdict {
+  const safeBytes = typeof bytes === 'number' && bytes >= 0 ? bytes : 0;
+  const safeLimit = limit > 0 ? limit : ADDON_CONFIG_LIMIT;
+  return {
+    over: safeBytes > safeLimit,
+    near: safeBytes <= safeLimit && safeBytes >= safeLimit * 0.8,
+    bytes: safeBytes,
+    limit: safeLimit,
+    percent: safeLimit > 0 ? Math.round((safeBytes / safeLimit) * 100) : 0,
+  };
+}
+
+/**
+ * 测量**整份配置**的体积 —— 专供配置 UI 实时展示，与 `saveConfig` 的判定**同源**。
+ *
+ * 🔴 为什么必须与保存同源（而不是 UI 自己 `JSON.stringify(data)` 估一个）：
+ *   保存走的是「**瘦身形态**」——`serializeConfig` 会把 fieldName / fieldType /
+ *   options / linkTableId / isPrimary 这些运行时可重取的元数据全部剥离。
+ *   一个 30 字段的选择型表单，「完整形态」可能 20KB+ 而「瘦身形态」只有 2-3KB
+ *   （options 数组是大头，30 项 × N 字段）。
+ *   若 UI 用完整形态估算，就会显示「已到 200%、马上超限」，而实际保存轻松通过 ——
+ *   用户会立刻不再相信这个数字，比不显示更糟。
+ *   反过来若估算过小，又会出现「界面显示 8KB、点保存却报超限」。
+ *   所以两边**必须**严格复用 serializeConfig → estimateConfigBytes → judgeConfigSize。
+ *
+ * 与 `saveConfig` 的差异仅为 `baseId` 标记（保存时异步取，量级几十字节）：
+ *   `getBaseId()` 在应用模式下优先返回 baseToken，因此这里用 baseToken 一并补上
+ *   `baseId`，使字节数与保存时几乎完全一致。
+ *
+ * @param data      当前**整份** PluginData（不是单份表单 —— 保存是全量覆盖）
+ * @param opts.baseToken  应用模式数据源标记（有则补入，与保存时写入的保持一致）
+ */
+export function measureConfigSize(
+  data: PluginData | null | undefined,
+  opts?: { baseToken?: string }
+): ConfigSizeVerdict {
+  if (!data) return judgeConfigSize(0);
+  let thin: any;
+  try {
+    thin = serializeConfig(data);
+  } catch {
+    // 估算失败（循环引用等）：按「未超限」处理，不阻断 —— 与 judgeConfigSize 对负数的语义一致
+    return judgeConfigSize(-1);
+  }
+  if (opts?.baseToken && thin && typeof thin === 'object') {
+    // 与 saveConfig 写入的标记对齐：baseToken 是权威标识，baseId 取其同值
+    thin.baseToken = opts.baseToken;
+    thin.baseId = opts.baseToken;
+  }
+  const bytes = estimateConfigBytes(thin);
+  return judgeConfigSize(bytes);
+}
+
+/**
+ * 超限时给用户的可操作提示：说清「超了多少 / 谁在占体积 / 该怎么减」。
+ * 不返回 undefined，调用方可以直接 toast。
+ */
+export function describeSizeOverflow(v: ConfigSizeVerdict, formCount: number): string {
+  const overBy = Math.max(0, v.bytes - v.limit);
+  return (
+    `配置体积 ${v.bytes} B 超过飞书上限 ${v.limit} B（超 ${overBy} B，占 ${v.percent}%），宿主会直接丢弃这份配置。` +
+    `当前共 ${formCount} 份表单。` +
+    `请减少：① 表单份数（每份都全量进同一个 10240 预算）；` +
+    `② 子表数量与子表字段数；③ 条件规则数量；④ 过长的手填文案（区块名称 / 占位提示 / 只读提示）。`
+  );
 }
 
 /**
@@ -283,6 +444,9 @@ async function hydrateForm(
       base.fieldType = m.type;
       base.options = m.options;
       base.linkTableId = (m as any).linkTableId;
+      // ★ 主字段标记是运行时元信息（序列化时被剥离），必须在这里补回 ——
+      //   配置端要靠它把主字段从「列表显示字段 / 状态字段」候选里排除。
+      if ((m as any).isPrimary) base.isPrimary = true;
       // 用户若没改 label，默认用字段名
       if (!base.label) base.label = m.name;
     }
@@ -309,7 +473,62 @@ async function hydrateForm(
         .map((sf: any) => hydrateField(sf, subIdxs[i])),
     })),
     conditionalRules: rules,
+    /**
+     * ★ 提交后可编辑：原样带回（全部是用户决策，无需从 base 补全）。
+     *   这里**必须显式赋值**：`...form` 虽然也会带过来，但 hydrate 的入参类型是
+     *   瘦身结构，显式赋值能保证「读回来的形态」与「写进去的形态」一致，
+     *   避免将来有人在序列化里改字段名后两边悄悄不一致。
+     */
+    ...(form.recordEdit ? { recordEdit: hydrateRecordEdit(form.recordEdit as any) } : {}),
   };
+}
+
+/**
+ * 反序列化「提交后可编辑」配置：
+ * 只做字段兜底与类型收敛，不猜任何值（例如 mineOnly 缺省为 true 是**语义默认**，
+ * 与「用户显式选了 false」必须能区分 —— 序列化时只在 false 时存，正是为此）。
+ */
+function hydrateRecordEdit(raw: any): RecordEditConfig {
+  const out: RecordEditConfig = { enabled: !!raw?.enabled };
+  if (raw?.filter) {
+    out.filter = {
+      mineOnly: raw.filter.mineOnly !== false,
+      conditions: Array.isArray(raw.filter.conditions)
+        ? raw.filter.conditions
+            .filter((c: any) => c && typeof c.fieldId === 'string' && c.fieldId)
+            .map((c: any) => ({
+              fieldId: c.fieldId,
+              operator: c.operator ?? 'is',
+              ...(c.value !== undefined ? { value: c.value } : {}),
+            }))
+        : [],
+    };
+  }
+  if (Array.isArray(raw?.summaryFieldIds)) {
+    /**
+     * 🔴 上限必须与「渲染端」和「配置端」三处一致（当前 = 3）：
+     *   · 渲染端 `MAX_LIST_DETAIL_FIELDS`（recordListDisplay.ts）
+     *   · 配置端 `MAX_LIST_DISPLAY_FIELDS`（RecordEditConfigPanel.tsx）
+     *   · 反序列化这里 `.slice(0, 3)`
+     * 任何一处落后，都会造成「用户选了第 3 个字段 → 保存成功 → 刷新后消失」。
+     */
+    out.summaryFieldIds = raw.summaryFieldIds
+      .filter((x: any) => typeof x === 'string' && x)
+      .slice(0, MAX_LIST_DETAIL_FIELDS);
+  }
+  if (typeof raw?.sortFieldId === 'string' && raw.sortFieldId) out.sortFieldId = raw.sortFieldId;
+  if (typeof raw?.statusFieldId === 'string' && raw.statusFieldId) out.statusFieldId = raw.statusFieldId;
+  if (Array.isArray(raw?.editableStatusValues)) {
+    out.editableStatusValues = raw.editableStatusValues.filter((x: any) => typeof x === 'string');
+  }
+  /**
+   * 🔴 与 serializeRecordEdit 严格配对：只有「显式存了 false」才还原成 false。
+   * 缺省（undefined）保持 undefined，让消费端 `!== false` 的语义回落到「开启」。
+   * 绝不能写成 `if (raw?.allowAddRows) out.allowAddRows = true` —— 那样 false 永远读不回来。
+   */
+  if (raw?.allowAddRows === false) out.allowAddRows = false;
+  if (typeof raw?.readonlyHint === 'string' && raw.readonlyHint) out.readonlyHint = raw.readonlyHint;
+  return out;
 }
 
 async function safeGetFieldMetaList(tableId: string): Promise<FieldMetaLite[]> {

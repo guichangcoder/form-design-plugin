@@ -9,6 +9,11 @@ import {
   SearchHandle,
   FieldRow,
 } from '../../services/tableRecordCache';
+import {
+  getCachedLinkLabel,
+  primeLinkLabels,
+  resolveLinkLabels,
+} from '../../services/linkLabelService';
 
 interface Props {
   /** 已选记录 ID 列表 */
@@ -62,6 +67,8 @@ export function LinkSelector({
   const [primaryFieldId, setPrimaryFieldId] = useState('');
   // 已选值的标签（未加载到候选时用 getRecordsByIds 补全）
   const [selectedLabels, setSelectedLabels] = useState<Map<string, string>>(new Map());
+  /** 标签缓存更新后自增，逼 Tag 重渲染读到新文本 */
+  const [labelTick, setLabelTick] = useState(0);
 
   /** 解析关联目标表与主字段（仅元信息，代价极小） */
   useEffect(() => {
@@ -120,34 +127,51 @@ export function LinkSelector({
     };
   }, [opened, targetTableId, primaryFieldId, preview]);
 
-  /** 已选值标签补全（展开后，候选里没有的用 getRecordsByIds 取回） */
+  /**
+   * ★ 已选值标签补全 —— **不再要求先展开下拉**。
+   *
+   * 🔴 曾经的缺陷（用户截图：`recvw0QDZX442f`）：
+   *   旧实现的守卫是 `if (!opened || ...) return;`，于是**不点开下拉就永不补全**，
+   *   `labelOf` 落到最后一行 `|| id` → 屏幕上直接显示 recordId。
+   *   可用户进入编辑页的第一件事就是看内容，凭什么要先点一下下拉才看到名字？
+   *
+   * 另外这里顺便把候选里已有的文本**回填共享缓存**（primeLinkLabels）：
+   *   只读渲染层与其它关联字段都能直接命中，不重复请求。
+   */
   useEffect(() => {
-    if (!opened || !targetTableId || !primaryFieldId || preview) return;
-    const ids = Array.isArray(value) ? value : [];
-    const known = new Set([
-      ...head.map((c) => c.recordId),
-      ...searchHits.map((c) => c.recordId),
-    ]);
-    const missing = ids.filter((id) => !known.has(id) && !selectedLabels.has(id));
-    if (missing.length === 0) return;
+    if (preview || !targetTableId) return;
+    // 候选里已有的文本先入缓存（零成本）
+    const fromCandidates: { recordId: string; text: string }[] = [];
+    for (const c of [...head, ...searchHits]) {
+      if (c.recordId && c.label && c.label !== c.recordId) {
+        fromCandidates.push({ recordId: c.recordId, text: c.label });
+      }
+    }
+    if (fromCandidates.length) primeLinkLabels(targetTableId, fromCandidates);
+
+    const ids = Array.isArray(value) ? value.filter((x) => typeof x === 'string' && !!x) : [];
+    if (ids.length === 0) return;
+    // 只请求「候选里没有、缓存里也没有」的
+    const missing = ids.filter(
+      (id) => !fromCandidates.some((c) => c.recordId === id) && !getCachedLinkLabel(targetTableId, id)
+    );
+    if (missing.length === 0) {
+      // 全部命中缓存 → 仍需一次「重渲染」让 Tag 读到新文本
+      setLabelTick((t) => t + 1);
+      return;
+    }
     let alive = true;
     (async () => {
-      try {
-        const table = await getTableStrict(targetTableId);
-        const recs: any[] = await (table as any).getRecordsByIds(missing.slice(0, 200));
-        const map = new Map<string, string>();
-        for (const r of recs ?? []) {
-          map.set(r.recordId, stringify((r.fields ?? {})[primaryFieldId]) || r.recordId);
-        }
-        if (alive && map.size) setSelectedLabels((m) => new Map([...m, ...map]));
-      } catch {
-        /* 标签补全失败则退回显示 id */
-      }
+      const got = await resolveLinkLabels(targetTableId, missing);
+      if (!alive || got.size === 0) return;
+      const map = new Map(got);
+      setSelectedLabels((m) => new Map([...m, ...map]));
+      setLabelTick((t) => t + 1);
     })();
     return () => {
       alive = false;
     };
-  }, [opened, value, head, searchHits, primaryFieldId, selectedLabels, targetTableId, preview]);
+  }, [opened, value, head, searchHits, targetTableId, preview]);
 
   /** 关键字输入：取消上一次搜索 → 逐页查询，命中即时并入 */
   const handleSearch = useCallback(
@@ -206,11 +230,31 @@ export function LinkSelector({
   }, []);
 
   const selectedIds = Array.isArray(value) ? value : [];
-  const labelOf = (id: string) =>
-    head.find((c) => c.recordId === id)?.label ||
-    searchHits.find((c) => c.recordId === id)?.label ||
-    selectedLabels.get(id) ||
-    id;
+  /**
+   * 显示名解析顺序：候选（最新 200 / 搜索命中）→ 本组件补全结果 → **共享标签缓存** → 兜底 id。
+   *
+   * 🔴 加「共享标签缓存」这一层（2026-11-05）：
+   *   只读渲染层（LinkLabelProvider）与其它关联字段会把解析到的文本回填同一份缓存。
+   *   本组件若不读它，就会出现「详情页已显示名称、编辑页仍显示 rec...」的分裂。
+   *
+   * 最后仍然保留 `|| id` 兜底：这里是**下拉控件**，选中项必须有可点击的文案，
+   * 留空会让用户不知道选中了什么；只读展示层则相反，宁可不显示也不暴露 id
+   * （见 utils/displayText.ts 的三条铁律）。
+   *
+   * ⚠️ `labelTick` 必须进依赖：缓存是**组件外**的 Map，写它不会触发 React 更新。
+   *   补全成功后 bump 一次 tick，才能让这里的闭包重建、Tag 读到新文本。
+   *   少这一项时表现是「数据已解析但界面仍是 rec...」，很难定位。
+   */
+  const labelOf = useCallback(
+    (id: string) =>
+      head.find((c) => c.recordId === id)?.label ||
+      searchHits.find((c) => c.recordId === id)?.label ||
+      selectedLabels.get(id) ||
+      (targetTableId ? getCachedLinkLabel(targetTableId, id) : undefined) ||
+      id,
+    // labelTick 看着"没用到"，但它是缓存更新的重渲染信号，见上方注释
+    [head, searchHits, selectedLabels, targetTableId, labelTick]
+  );
 
   const apply = (ids: string[]) => onChange(ids);
 

@@ -14,6 +14,11 @@ export interface FieldMetaLite {
   type: FieldType;
   options: { id: string; name: string; color?: string }[];
   linkTableId?: string;
+  /**
+   * ★ 是否为主字段（索引列）。
+   * 供配置端「列表显示字段 / 状态字段候选排除主字段」与 hydrate 补全使用。
+   */
+  isPrimary?: boolean;
 }
 
 /** 获取当前多维表格所有数据表元信息 */
@@ -37,6 +42,8 @@ export async function getFieldMetaList(tableId: string): Promise<FieldMetaLite[]
         m.type === FieldType.SingleLink || m.type === FieldType.DuplexLink
           ? (m as { property?: { tableId?: string } }).property?.tableId
           : undefined,
+      // ★ 主字段标记：配置端据此把主字段从「列表显示字段 / 状态字段」候选里排除
+      isPrimary: !!(m as { isPrimary?: boolean }).isPrimary,
     }));
 }
 
@@ -51,6 +58,7 @@ export function metaToFieldConfig(meta: FieldMetaLite): FieldConfig {
     label: meta.name,
     options: meta.options,
     linkTableId: meta.linkTableId,
+    ...(meta.isPrimary ? { isPrimary: true } : {}),
   };
 }
 

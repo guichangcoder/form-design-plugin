@@ -149,6 +149,16 @@ export interface FieldConfig {
   options?: { id: string; name: string; color?: string }[];
   /** 关联字段指向的表 ID（仅关联类型） */
   linkTableId?: string;
+  /**
+   * ★ 是否为主字段（索引列）。
+   *
+   * 🔴 这是**运行时元信息**（来自 base 元信息），不是用户决策，
+   *   因此登记在 `configSize.ts` 的 `STRIP_FIELDS` 里，保存时被剥离、
+   *   加载时由 base 元信息补回。两个消费点都靠它去重：
+   *     · 配置端：列表显示字段 / 状态字段的候选项排除主字段（它恒为卡片标题）；
+   *     · 渲染端：卡片明细行排除主字段（否则老配置里选过主字段就会显示重复）。
+   */
+  isPrimary?: boolean;
   /** 选项引用（仅单选/多选）：配置后忽略固定 options，改为从源表动态取选项 */
   optionRef?: OptionReference;
   /**
@@ -248,6 +258,91 @@ export interface ConditionalRule {
  */
 export type MainColumns = 1 | 2 | 3;
 
+/**
+ * ★ 提交之后可编辑（2026-11-04 新增）。
+ *
+ * 需求：用户提交后，在**状态变更前**还能回来修改自己那条记录（跨主子表）；
+ * 状态一变、多维表格原生权限收回写权限后，该记录变为「可查不可改」。
+ *
+ * 🔴 设计铁律 —— 权限一律由多维表格原生控制，插件**不做任何权限判断**：
+ *   - 「能不能看见」由原生「可阅读的记录范围」决定（SDK 一律以当前打开者身份读，
+ *     服务端只返回他有权限的记录，插件既无法也不应该提权）；
+ *   - 「能不能改」由原生「可编辑的记录范围」决定，插件只在**真正写入的那一刻**
+ *     接受宿主裁决（RecordsPermissionDenied / CellPermissionDenied），
+ *     被拒即降级为只读并记住结论。
+ *
+ * 为什么插件不能自己按状态字段判断：那就是第二套权限模型。
+ * 用户在多维表格里改了权限规则，插件里的判断就会与真实权限不一致。
+ */
+export interface RecordEditConfig {
+  /** 是否启用「我的记录」入口（关闭时插件行为与旧版完全一致） */
+  enabled: boolean;
+  /**
+   * 列表范围条件（**可选**，留空 = 不额外过滤，完全交给原生「可阅读范围」）。
+   *
+   * ⚠️ 不要在这里填「状态 = 进行中」这类会随流程变化的字段：
+   * 记录一旦不满足条件就会从列表里**消失**，用户连查都查不到，
+   * 与「可查询、只读」的需求直接冲突。状态只应作为列表徽标与快速筛选。
+   */
+  filter?: RecordFilter;
+  /**
+   * 「列表显示字段」（列表第二行显示的字段 ID，最多 3 个，见 MAX_LIST_DETAIL_FIELDS）：
+   * 如「合同号」「客户名称」，让用户在列表里就认出是哪条记录。
+   *
+   * 🔴 主字段与状态字段**不必也不应**配在这里 —— 它们各自在卡片标题位与状态标签位
+   *   展示。配置端候选已排除主字段；即便老配置里配了，渲染层也会强制去重
+   *   （见 `utils/recordListDisplay.ts::pickListDetailFields`）。
+   * 留空时自动取表格里主字段之后的 3 个有值字段。
+   */
+  summaryFieldIds?: string[];
+  /**
+   * 列表按哪个字段降序排序。
+   * 缺省顺序：CreatedTime（创建时间）倒序 → ModifiedTime → 不排。
+   * 之所以默认创建时间而非修改时间：用户要的是「我刚提交的那条排最上面」，
+   * 按修改时间会让「早录入、刚被改过」的记录插到最前。
+   */
+  sortFieldId?: string;
+  /**
+   * 状态徽标字段（如「合同状态」）。仅用于列表展示与「只看可编辑」筛选，
+   * **不参与任何权限判断**。
+   */
+  statusFieldId?: string;
+  /**
+   * 「只看可编辑」筛选时，视为可编辑的状态值。
+   * ⚠️ 这只是**列表筛选**的便利开关，不是权限来源；
+   * 真正的可编辑性仍由原生权限在保存时裁决。
+   */
+  editableStatusValues?: string[];
+  /** 子表是否允许新增行（不允许删行 —— 删除是不可逆操作，一律禁止） */
+  allowAddRows?: boolean;
+  /** 只读时的提示文案（缺省用内置文案） */
+  readonlyHint?: string;
+}
+
+/**
+ * 记录列表的过滤条件（供「我的记录」列表使用）。
+ * 语义：全部条件同时满足（AND）。
+ */
+export interface RecordFilter {
+  /**
+   * 限定为「当前用户提交的记录」。
+   * 判定依据：记录创建人 = 当前用户（插件写入用的是当前用户身份，
+   * 故创建人天然就是提交人，无需额外配置人员字段）。
+   * 缺省 true。
+   */
+  mineOnly?: boolean;
+  /** 附加的字段条件（如「客户名称 包含 xx」），可选 */
+  conditions?: RecordFilterCondition[];
+}
+
+/** 单条列表过滤条件 */
+export interface RecordFilterCondition {
+  fieldId: string;
+  /** 仅支持服务端可用的比较方式，避免本地全量扫描 */
+  operator: 'is' | 'isNot' | 'contains' | 'doesNotContain' | 'isEmpty' | 'isNotEmpty';
+  value?: string;
+}
+
 /** 插件完整配置（持久化到 bridge / dashboard） */
 export interface FormPluginConfig {
   /** 表单唯一 ID（多表单场景下用于区分与关联） */
@@ -272,6 +367,13 @@ export interface FormPluginConfig {
   };
   subTables: SubTableConfig[];
   conditionalRules: ConditionalRule[];
+  /**
+   * ★ 提交后可编辑（2026-11-04）。
+   * 缺省（含旧配置）＝ 不启用 → 插件仍是纯「只写表单」，渲染路径零变化。
+   * ⚠️ 新增/修改此项必须同步 configSize.ts 的 serializeConfig 白名单，
+   *    否则保存时被瘦身剥离 → 管理员保存成功、发布后功能静默消失。
+   */
+  recordEdit?: RecordEditConfig;
 }
 
 /** 表单填写态：值映射，key 为 fieldId */

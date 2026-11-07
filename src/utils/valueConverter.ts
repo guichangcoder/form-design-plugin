@@ -3,7 +3,7 @@ import { FieldConfig, FormValues } from '../types';
 import { isEmptyValue } from './validator';
 import { getTableStrict, getBaseOrThrow } from '../services/appContext';
 import { getLinkTargetTableId } from '../services/baseService';
-import { isWritableFieldType } from './fieldMapper';
+import { isWritableFieldType, extractSelectOptions } from './fieldMapper';
 
 /**
  * 将表单态的单个字段值，转换为多维表格 SDK 写入所需的 cell 值格式。
@@ -12,7 +12,8 @@ import { isWritableFieldType } from './fieldMapper';
 export function convertCellValue(
   type: FieldType,
   raw: unknown,
-  field?: FieldConfig
+  field?: FieldConfig,
+  metaOptions?: { id: string; name: string }[]
 ): unknown {
   switch (type) {
     case FieldType.DateTime: {
@@ -26,18 +27,39 @@ export function convertCellValue(
       // 这里对直接调用兜底返回原值（File[] 由 SDK 字段 transform 处理）。
       return raw;
     case FieldType.SingleSelect:
-      return toSelectCellValue(raw, field);
+      return toSelectCellValue(raw, field, metaOptions);
     case FieldType.MultiSelect:
-      return Array.isArray(raw) ? raw.map((v) => toSelectCellValue(v, field)) : raw;
+      return Array.isArray(raw) ? raw.map((v) => toSelectCellValue(v, field, metaOptions)) : raw;
     default:
       return raw;
   }
 }
 
-function toSelectCellValue(raw: unknown, field?: FieldConfig): unknown {
+/**
+ * 表单态选项值 → SDK 单元格 `{id,text}`。
+ *
+ * 🔴 表单态的值是**选项名**（与 FieldRenderer 的 optionList 同域，见 optionValue.ts）。
+ *   这里把它换回 `{id, text}`：id 优先从**运行时元信息**取（`metaOptions`），
+ *   拿不到再用配置里的 options 兜底。
+ *
+ * 为什么必须优先用运行时元信息：`options` 是体积优化的剥离字段
+ * （configSize.STRIP_FIELDS），刷新后靠 hydrate 从 base 元信息补回；一旦补不回
+ * （base 未绑定 / 字段读不到），按配置查不到 id，旧实现会把**选项名当 id 写进去**，
+ * 于是服务端要么新增一个同名选项、要么直接拒绝。运行时这条路本来就拿到了 meta，
+ * 用它最可信。
+ *
+ * 最后一条兜底（都查不到 → id 用原值）保持旧行为：宁可交给服务端裁决并报错，
+ * 也不在这里静默丢弃用户的取值。
+ */
+function toSelectCellValue(
+  raw: unknown,
+  field?: FieldConfig,
+  metaOptions?: { id: string; name: string }[]
+): unknown {
   if (raw && typeof raw === 'object') return raw;
   const value = String(raw ?? '');
-  const option = field?.options?.find((o) => o.id === value || o.name === value);
+  const pool = metaOptions && metaOptions.length > 0 ? metaOptions : field?.options ?? [];
+  const option = pool.find((o) => o.id === value || o.name === value);
   return { id: option?.id ?? value, text: option?.name ?? value };
 }
 
@@ -115,7 +137,13 @@ export async function convertToSdkFormat(
       );
       continue;
     }
-    result[field.fieldId] = convertCellValue(meta.type, raw, field);
+    // 单选/多选：表单态是选项名，写回需要 {id,text}。
+    // 选项域优先用**运行时元信息**（配置里的 options 可能被瘦身剥离且 hydrate 补不回）。
+    const metaOpts =
+      meta.type === FieldType.SingleSelect || meta.type === FieldType.MultiSelect
+        ? extractSelectOptions(meta as any)
+        : undefined;
+    result[field.fieldId] = convertCellValue(meta.type, raw, field, metaOpts);
   }
   return result;
 }

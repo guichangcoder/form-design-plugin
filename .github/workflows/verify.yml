@@ -1,0 +1,55 @@
+name: 校验
+
+# 每次 push 到 main / 提 PR 时跑全套校验。
+# 为什么必须自动化（SPEC 第 10.3 章）：项目的质量基线是 900+ 条内存回归断言
+# 与一个 Hooks 顺序闸门，全靠人工在本机跑。一旦本地漏跑一次，
+# 「编辑态无法编辑」这类会让界面整体不可用的问题就会被带到线上。
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+# 同一分支的重复触发只保留最新一次（避免连续提交时排队堆积）
+concurrency:
+  group: verify-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: 类型检查 / Hooks 闸门 / 构建 / 回归
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Node.js
+        uses: actions/setup-node@v4
+        with:
+          # 与本地开发一致的 Node 大版本（package.json engines: node >= 18）
+          node-version: '20'
+          # ★ 必须用官方 registry 的 lock 来缓存：
+          #   package-lock.json 的 resolved 源必须全为 registry.npmjs.org，
+          #   本机若曾用镜像源生成 lock，会在这里 `npm ci` 直接失败。
+          cache: 'npm'
+
+      - name: 安装依赖（严格按 lock）
+        run: npm ci
+
+      - name: 类型检查
+        run: npm run typecheck
+
+      - name: Hooks 顺序闸门
+        # 扫描整个 src：任何「hook 被 early return 跨过」都会让 React 抛
+        # Rendered more hooks than during the previous render，必须零违规
+        run: npm run lint:hooks
+
+      - name: 内存回归测试
+        run: npm run test:regression
+
+      - name: 生产构建
+        # emptyOutDir:true，从空目录产出，确保没有任何历史哈希资源混入
+        run: npm run build

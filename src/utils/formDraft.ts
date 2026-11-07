@@ -24,6 +24,13 @@ export const DRAFT_DATE_MARK = '__draftType';
 export interface DraftPayload {
   /** 草稿所属表单 ID */
   formId: string;
+  /**
+   * 草稿归属的记录 ID。
+   * - 新建草稿：不带（undefined）—— 与历史草稿结构兼容。
+   * - 编辑已有记录的草稿：必须带 —— 读取时用它自证「这份草稿确实是这条记录的」，
+   *   防止 key 被手工改串 / 记录被删后残留草稿被误用。
+   */
+  recordId?: string;
   /** 写入时间（毫秒时间戳），用于展示「草稿保存于 xx」 */
   savedAt: number;
   /** 主表值（已序列化） */
@@ -166,14 +173,28 @@ export function mergeDraftRow<T extends Record<string, unknown>>(
 }
 
 /**
- * 生成草稿的存储 key：**按 base + 表单 + 用户三重隔离**。
+ * 生成草稿的存储 key：**按 base + 表单 + 用户三重隔离**（编辑态再加记录 ID）。
  *
  * 为什么必须隔离到用户：
  *   插件运行在浏览器 iframe 里，localStorage 是**同域名共用**的。如果只按表单 ID 存，
  *   A 同事填的内容会在 B 同事打开时被恢复出来 —— 既困惑又可能泄露信息。
  * 为什么必须带 baseToken：
  *   同一份表单配置可能被复制到别的多维表格（1:N 关系），草稿必须归属各自的 base。
+ *
+ * ★★ 第四维 recordId（只读 / 编辑记录时的草稿）：
+ *   「编辑某条已有记录」的草稿与「新建」的草稿是**两件事**，绝不能共用同一个 key：
+ *     - 若共用 → 用户「新建」时填了一半的内容会被填进某条记录的编辑框（反之亦然），
+ *       看起来像「记录被莫名改了」，实际是草稿串位。
+ *     - 同一条记录内部也要一记录一草稿（A 记录的草稿不能拿去填 B 记录）。
+ *   recordId 缺省（undefined / 空串）时**不追加任何段**，让新建草稿的 key 与历史完全一致——
+ *   老草稿不能因为加了新维度就全部失效。
  */
-export function draftStorageKey(baseToken: string, formId: string, userId: string): string {
-  return `formDesignDraft:${baseToken || 'nobase'}:${formId}:${userId || 'anonymous'}`;
+export function draftStorageKey(
+  baseToken: string,
+  formId: string,
+  userId: string,
+  recordId?: string
+): string {
+  const head = `formDesignDraft:${baseToken || 'nobase'}:${formId}:${userId || 'anonymous'}`;
+  return recordId ? `${head}:rec:${recordId}` : head;
 }

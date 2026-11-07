@@ -37,6 +37,10 @@ interface Props {
   preview?: boolean;
   /** ★ 全表单值作用域（仅当有字段配置了 formRef 时才下传） */
   formScope?: FormScope | null;
+  /** ★ 记录编辑态：禁止删除行（删除不可逆，编辑场景无撤销通道） */
+  lockRows?: boolean;
+  /** 是否允许新增行（undefined = 沿用 sub.allowMultiple 的原语义） */
+  allowAddRows?: boolean;
 }
 
 /**
@@ -64,16 +68,32 @@ export const SubFormTable = React.memo(function SubFormTable({
   onFieldBlur,
   preview,
   formScope,
+  lockRows,
+  allowAddRows,
 }: Props) {
-  const showActionColumn = sub.allowMultiple && rows.length > 1;
+  /** 新增行：记录编辑态由 allowAddRows 决定，新建态沿用 sub.allowMultiple */
+  const canAdd = typeof allowAddRows === 'boolean' ? allowAddRows : sub.allowMultiple;
+  /** 操作列只在「允许删除」时出现 —— 记录编辑态不显示，避免误导 */
+  const showActionColumn = !lockRows && sub.allowMultiple && rows.length > 1;
   const { columns, minWidth, empty } = buildSubColumns(sub, cond, rows.length, showActionColumn);
 
   const changeCell = (rowIndex: number, fieldId: string, v: unknown) =>
     onChange(updateRowAt(sub.fields, rows, rowIndex, fieldId, v));
 
-  const removeRow = (idx: number) => onChange(removeRowAt(rows, idx));
+  /** ★ 记录编辑态禁止删行（与纵向卡片同一约束） */
+  const removeRow = (idx: number) => {
+    if (lockRows) {
+      toast('编辑已有记录时不允许删除明细，如需删除请到多维表格中操作', 'warning');
+      return;
+    }
+    onChange(removeRowAt(rows, idx));
+  };
 
   const addRow = () => {
+    if (!canAdd) {
+      toast('当前状态下不允许新增行', 'warning');
+      return;
+    }
     if (!canAppendRow(sub.maxRows, rows.length)) {
       toast(`最多添加 ${sub.maxRows} 条`, 'warning');
       return;
@@ -188,7 +208,7 @@ export const SubFormTable = React.memo(function SubFormTable({
           </tbody>
         </table>
       </div>
-      {sub.allowMultiple && (
+      {canAdd && (
         <Button className="add-row-btn" icon={<IconPlus />} onClick={addRow}>
           添加一行
         </Button>

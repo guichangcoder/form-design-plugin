@@ -50,11 +50,26 @@ export function draftMountKey(
 /**
  * 判断「外部传入的配置」是否应当覆盖当前草稿。
  *
- * 用于组件内 effect 兜底：只有当外部配置的指纹与「上一次已采纳的指纹」不同时才覆盖，
+ * 用于组件内 effect 兜底：只有当外部配置与「上一次已采纳的」不同才覆盖，
  * 否则用户每敲一个字都会被外部旧对象覆盖回去（典型半受控频闪）。
  *
- * @param incomingKey  本次 props 里 initialConfig 的指纹
- * @param adoptedKey   上次已同步进 draft 的指纹
+ * 🔴🔴 为什么参数从「结构指纹」改成「内容指纹」（2026-11-06 整改）：
+ * 原来传的是 `draftMountKey(...)`，而它**只含结构信息**（表单 id / 版本 / 主表 id /
+ * 列数 / 字段 id 序列 / 子表 id 序列）。实测证据：
+ *   只改 formTitle / label / visible / required / 条件规则内容
+ *   → 前后两次 `draftMountKey` **完全相同** → 这里返回 false → 草稿不采纳新配置
+ *   → 配置面板停在上一个对象，用户看到「我明明改了、保存了，可界面还是旧样子」。
+ *
+ * 关键区分（两者职责必须分开，不能合并成一个 key）：
+ *   · **组件挂载 key** 用 `draftMountKey`：只含结构 → 改文案不会重挂载 → 输入框不失焦；
+ *   · **是否采纳** 用 `contentFingerprint`：含全部内容 → 内容一变就必须采纳。
+ *   两个判定服务两个不同目的，混用哪个都会出问题。
+ *
+ * ⚠️ 调用方必须保证传入的是**内容指纹**（utils/stableJson.ts::contentFingerprint），
+ *   不能图省事继续传 draftMountKey —— 那正是本次要修掉的缺陷。
+ *
+ * @param incomingKey  本次 props 里 initialConfig 的内容指纹
+ * @param adoptedKey   上次已同步进 draft 的内容指纹
  * @param dirty        当前草稿是否有用户未保存的改动
  */
 export function shouldAdoptIncoming(
@@ -62,11 +77,24 @@ export function shouldAdoptIncoming(
   adoptedKey: string | null,
   dirty: boolean
 ): boolean {
-  // 同一份配置：不覆盖（否则会把用户正在编辑的内容冲掉）
+  // 同一份内容：不覆盖（否则会把用户正在编辑的内容冲掉）
   if (incomingKey === adoptedKey) return false;
-  // 有未保存改动且外部配置没换 → 不覆盖
-  if (dirty && adoptedKey !== null && incomingKey === adoptedKey) return false;
-  // 外部换了一份配置 → 必须采纳（这是「再次进入配置态看到最新配置」的关键）
+  // 第一次拿到外部配置：必须采纳
+  if (adoptedKey === null) return true;
+  /**
+   * 外部内容变了 → 采纳。
+   *
+   * 这里的 `dirty` 不再用于「阻止采纳」：原先写成
+   * `if (dirty && adoptedKey !== null && incomingKey === adoptedKey) return false;`
+   * —— 那个条件已被上一行的 `incomingKey === adoptedKey` 完全覆盖，是**死分支**
+   * （同一份内容上面早就 return false 了）。真正的语义是：
+   * 只要外部内容变了，就必须采纳，哪怕本地有未保存改动 ——
+   * 因为外部内容变化意味着「宿主里的配置已经被别处改过了」（保存成功、
+   * 或另一个入口更新），继续保留本地草稿会让用户在一个过期的基线上编辑，
+   * 保存时把别人的改动整份覆盖掉，比丢失自己的草稿更糟。
+   * 参数保留是为了不破坏调用方签名与既有回归断言。
+   */
+  void dirty;
   return true;
 }
 

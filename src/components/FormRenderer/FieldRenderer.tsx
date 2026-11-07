@@ -1,4 +1,4 @@
-import React, { useRef } from 'react';
+import React, { useMemo, useRef } from 'react';
 import { FieldType } from '@lark-base-open/js-sdk';
 import { FieldConfig } from '../../types';
 import {
@@ -22,6 +22,7 @@ import { FormRefSelect } from './FormRefSelect';
 import { fuzzyOptionFilter } from './fuzzyOptionFilter';
 import { hasOptionRef, resolveRefSelectVariant } from '../../utils/optionRef';
 import { FormScope, resolveFormRefSelectVariant, resolveOptionMode } from '../../utils/formFieldRef';
+import { buildStaticOptionList } from '../../utils/optionValue';
 import { FormValues } from '../../types';
 
 interface Props {
@@ -181,7 +182,15 @@ export function FieldRenderer({
   uniqueCompact,
   compact,
 }: Props) {
-  const options = (field.options ?? []).map((o) => ({ value: o.name, label: o.name }));
+  /**
+   * ★ 固定选项的下拉列表。
+   *
+   * 不只是 `options.map(...)`：还要给「当前值取不到名字」的情况补一条占位项。
+   * 不加这一步，Semi Select 找不到匹配项会把原始值（常是 `optxxxx` 选项 ID）
+   * 当作标签直接渲染 —— 这正是用户截图里的 `optyPaKF8V`。
+   * 见 optionValue.buildStaticOptionList。
+   */
+  const options = useMemo(() => buildStaticOptionList(field, value), [field, value]);
   /** 选项来源模式：formRef（表单内跨区块取值）优先 → optionRef（源表引用） → 固定选项 */
   const optionMode = resolveOptionMode(field);
 

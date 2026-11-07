@@ -8,12 +8,14 @@ import { IconPlus } from '@douyinfe/semi-icons';
 import { FieldConfigList } from './FieldConfigList';
 import { SubTableConfig } from './SubTableConfig';
 import { RuleEditor } from './RuleEditor';
+import { RecordEditConfigPanel } from './RecordEditConfigPanel';
 import { BasePicker } from './BasePicker';
 import { toast } from '../../utils/toast';
 import { DEFAULT_THEME, PRESET_COLORS, applyThemeColor } from '../../utils/theme';
 import { canListBases } from '../../services/appContext';
 import { MAIN_COLUMNS_OPTIONS, resolveMainColumns } from '../../utils/mainLayout';
-import { draftMountKey, shouldAdoptIncoming } from '../../utils/configDraft';
+import { shouldAdoptIncoming } from '../../utils/configDraft';
+import { contentFingerprint } from '../../utils/stableJson';
 
 interface Props {
   initialConfig: FormPluginConfig | null;
@@ -27,11 +29,37 @@ interface Props {
   onBaseChange?: (baseToken: string, baseName: string) => void;
   /** 草稿实时变化回调：应用模式「左预览」用它渲染实时表单预览 */
   onDraftChange?: (draft: FormPluginConfig) => void;
+  /**
+   * ★ 配置区顶部插槽（体积条 + 导入/导出按钮）。
+   *
+   * 🔴 设计为**可选**：不传时渲染结果与加入本 prop 之前**完全一致**（零破坏）。
+   *   它是「父级往配置面板里塞一块固定头部」的唯一入口，避免为此改动
+   *   面板内部任何既有逻辑（保存校验 / 草稿同步 / Hook 顺序全部不动）。
+   */
+  headerExtra?: React.ReactNode;
 }
 
+/**
+ * 新建空白表单的初始配置。
+ *
+ * 🔴 `id` 必须**一次生成、反复复用**（2026-11-06 整改 P1-7）。
+ *
+ * 原实现每次调用都 `genId()`，而 `defaultConfig()` 会被 `useState` 初始化函数调用，
+ * 组件每重挂载一次（key 变化、配置态来回切换）就产生一个**新的表单 id**。
+ * 上层 `handleSaveForm` 是按 `form.id` 匹配更新的：
+ *   匹配到 → 更新那份；匹配不到 → **追加一份新表单**（`[...base.forms, form]`）。
+ * 于是配置态多进出几次就多出几份"新建表单"，`defaultFormId` 还指向最初那份，
+ * 用户看到的就是「我改的配置没生效」（其实改到了一份新的空壳上）。
+ *
+ * 修法：模块级懒生成一次，同一次页面会话内所有 `defaultConfig()` 共享同一个 id。
+ * 语义上也正确：它代表「本会话正在创建的那份表单」，刷新后重新生成也无妨
+ * （刷新时用户还没填任何内容，不会与已有表单冲突）。
+ */
+let pendingFormId: string | null = null;
 function defaultConfig(): FormPluginConfig {
+  if (!pendingFormId) pendingFormId = genId();
   return {
-    id: genId(),
+    id: pendingFormId,
     version: CONFIG_VERSION,
     formTitle: '新建表单',
     formDescription: '',
@@ -40,6 +68,16 @@ function defaultConfig(): FormPluginConfig {
     subTables: [],
     conditionalRules: [],
   };
+}
+
+/**
+ * 配置保存成功（或用户明确放弃）后调用，让下一份新建表单拿到新 id。
+ * 不调用也不会出错：同一会话内连续新建会复用同一 id，
+ * 但 `handleSaveForm` 在第一次保存后就把它写进 forms，后续保存是「更新」而非「追加」，
+ * 行为正确。显式重置是为了支持「一份配置里创建第二份独立表单」的场景。
+ */
+export function resetPendingFormId(): void {
+  pendingFormId = null;
 }
 
 /** 分区卡片头：编号 + 标题 + 右侧说明 */
@@ -53,7 +91,7 @@ function SectionHead({ num, title, desc }: { num: string; title: string; desc?: 
   );
 }
 
-export function ConfigPanel({ initialConfig, onSave, onCancel, appMode, baseToken, onBaseChange, onDraftChange }: Props) {
+export function ConfigPanel({ initialConfig, onSave, onCancel, appMode, baseToken, onBaseChange, onDraftChange, headerExtra }: Props) {
   const { tables } = useTableMeta();
   const [draft, setDraft] = useState<FormPluginConfig>(() =>
     initialConfig && initialConfig.mainTable ? initialConfig : defaultConfig()
@@ -61,30 +99,37 @@ export function ConfigPanel({ initialConfig, onSave, onCancel, appMode, baseToke
   const { fields: mainFields } = useFieldMeta(draft.mainTable.tableId || undefined);
 
   /**
-   * 🔴 外部配置变化时同步草稿（2026-10-29 线上缺陷修复）。
+   * 🔴 外部配置变化时同步草稿。
    *
    * 背景：`useState` 的初始化函数**只在首次挂载执行一次**，之后 `initialConfig`
    * 怎么变都不会再进 draft。于是「保存后只生效一次、再进配置态看不到上次配置、
    * 刷新后配置像丢了」——根因就在这一行没有监听。
    *
-   * 修法：用「内容指纹」判定是否换了一份配置；只有真的换了才覆盖草稿，
-   * 否则用户每敲一个字都会被外部旧对象冲回去（半受控频闪）。
-   * 判定逻辑抽在 utils/configDraft.ts::shouldAdoptIncoming，可被测试真实调用。
+   * 🔴🔴 2026-11-06 修正：判定必须用**内容指纹**，不能用 `draftMountKey`。
+   *   `draftMountKey` 只含结构（表单 id/版本/主表/列数/字段 id 序列/子表 id 序列），
+   *   实测「只改 formTitle / label / visible / required / 条件规则」时指纹完全相同
+   *   → shouldAdoptIncoming 返回 false → 草稿不采纳新配置 → 界面停在上一个对象。
+   *   两者职责分离：
+   *     · 父级传下来的 `key` 用 draftMountKey（结构变才重挂载，改文案不丢焦点）；
+   *     · 这里用 contentFingerprint（内容变就必须采纳）。
    */
   const adoptedKeyRef = useRef<string | null>(null);
   const draftRef = useRef<FormPluginConfig>(draft);
   draftRef.current = draft;
   // 首次挂载即记录当前指纹：避免挂载后立刻把自己覆盖一遍
   if (adoptedKeyRef.current === null) {
-    adoptedKeyRef.current = draftMountKey(initialConfig?.id, initialConfig);
+    adoptedKeyRef.current = contentFingerprint(initialConfig ?? null);
   }
   useEffect(() => {
-    const incomingKey = draftMountKey(initialConfig?.id, initialConfig);
+    const incomingKey = contentFingerprint(initialConfig ?? null);
     const should = shouldAdoptIncoming(incomingKey, adoptedKeyRef.current, false);
     if (!should) return;
     if (initialConfig && initialConfig.mainTable) {
-      console.log('[ConfigPanel] 检测到外部配置变化，同步草稿', incomingKey);
+      console.log('[ConfigPanel] 检测到外部配置内容变化，同步草稿', incomingKey.length);
       setDraft(initialConfig);
+      adoptedKeyRef.current = incomingKey;
+    } else {
+      // 外部变成 null（例如切换数据源清空配置）：也要记下指纹，否则下次同样内容会再判一次
       adoptedKeyRef.current = incomingKey;
     }
   }, [initialConfig]);
@@ -211,6 +256,9 @@ export function ConfigPanel({ initialConfig, onSave, onCancel, appMode, baseToke
 
   return (
     <div>
+      {/* 顶部插槽（体积条 / 导入导出）。放在 fieldset 外 —— fieldset[disabled] 会连按钮一起禁掉 */}
+      {headerExtra}
+
       {/* 00 数据源（应用模式必选，官方 P0-1：Workspace 绑定） */}
       {needBase && (
         <div className="section-card">
@@ -436,6 +484,21 @@ export function ConfigPanel({ initialConfig, onSave, onCancel, appMode, baseToke
             config={draft}
             rules={draft.conditionalRules}
             onChange={(r) => setDraft((d) => ({ ...d, conditionalRules: r }))}
+          />
+        </div>
+      </div>
+
+      {/* 05 记录查看与修改（提交后可编辑） */}
+      <div className="section-card">
+        <SectionHead
+          num="05"
+          title="记录查看与修改"
+          desc="可选 · 提交后在插件里查看 / 修改自己的记录"
+        />
+        <div className="sec-body">
+          <RecordEditConfigPanel
+            config={draft}
+            onChange={(next) => setDraft((d) => ({ ...d, recordEdit: next }))}
           />
         </div>
       </div>

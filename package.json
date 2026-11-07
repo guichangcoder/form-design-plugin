@@ -12,7 +12,8 @@
     "build": "vite build",
     "typecheck": "tsc --noEmit",
     "preview": "vite preview --port 8848 --host",
-    "test:regression": "esbuild tests/regression.entry.mjs --bundle --platform=node --format=esm --outfile=tests/regression.bundle.mjs --log-level=error && node tests/regression.bundle.mjs"
+    "test:regression": "esbuild tests/regression.entry.mjs --bundle --platform=node --format=esm --outfile=tests/regression.bundle.mjs --log-level=error && node tests/regression.bundle.mjs",
+    "lint:hooks": "node scripts/scan-hooks-order.mjs src"
   },
   "dependencies": {
     "@douyinfe/semi-foundation": "^2.103.0",

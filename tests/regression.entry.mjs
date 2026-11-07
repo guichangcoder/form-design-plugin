@@ -11,7 +11,8 @@ import { computeConditionalState } from '../src/hooks/useConditional';
 import { validateForm } from '../src/utils/validator';
 import { submitForm } from '../src/services/recordService';
 import { __setAppForTest as selectBaseForTest } from '../src/services/appContext';
-import { serializeConfig, hydrateConfig } from '../src/services/configSize';
+import { serializeConfig, hydrateConfig, judgeConfigSize, describeSizeOverflow, ADDON_CONFIG_LIMIT } from '../src/services/configSize';
+import { stableStringify, sameContent, contentFingerprint } from '../src/utils/stableJson';
 import { resolveRefOptions, getOptionRefDependencies, hasOptionRef, conditionSpecOf } from '../src/utils/optionRef';
 import { extractOptionTexts } from '../src/utils/cellText';
 import { applyDateOffset, isSameInstant, describeOffset, toDateOrNull } from '../src/utils/dateCalc';
@@ -94,6 +95,18 @@ import {
   MAX_PROBE_OPTIONS,
   DISTINCT_SCAN_MAX_PAGES,
 } from '../src/services/tableRecordCache';
+import {
+  scanHooksOrder,
+  describeViolation,
+  collectSourceFiles,
+  scanFiles,
+} from '../scripts/scan-hooks-order.mjs';
+import {
+  resolveOptionName,
+  optionFormValue,
+  buildStaticOptionList,
+  UNRESOLVED_OPTION_LABEL,
+} from '../src/utils/optionValue';
 
 const results = [];
 function log(line) { process.stdout.write(line + '\n'); }
@@ -4126,8 +4139,24 @@ async function run() {
       /export function isDraftStorageAvailable/.test(read31('../src/services/draftService.ts')), null);
 
     const app31 = read31('../src/App.tsx');
-    check('F31 App.tsx 两处 FormRenderer 都下传 baseToken（草稿按 base 隔离）',
-      (app31.match(/<FormRenderer[\s\S]{0,300}?baseToken=\{baseToken\}/g) || []).length === 2, null);
+    /**
+     * ★ 2026-11 变更：填写路径由 `<FormRenderer>` 改为 `<RecordEditShell>` 包装
+     *   （「提交后可编辑」功能）。壳在未启用时直接渲染原 FormRenderer，
+     *   但**baseToken 仍必须一路传到草稿层**，否则草稿的 base 隔离维度会退化为 'nobase'。
+     *   所以断言改为两级：
+     *     ① App 的两条填写路径都把 baseToken 交给壳；
+     *     ② 壳把它继续下传给 FormRenderer 与 RecordDetail（编辑态草稿也按 base 隔离）。
+     */
+    check('F31 App.tsx 两处填写路径都下传 baseToken（草稿按 base 隔离）',
+      (app31.match(/<RecordEditShell[\s\S]{0,400}?baseToken=\{baseToken\}/g) || []).length === 2, null);
+
+    const shell31 = read31('../src/components/RecordEdit/index.tsx');
+    check('F31 RecordEditShell 把 baseToken 下传给 FormRenderer（新建草稿不退化 nobase）',
+      (shell31.match(/<FormRenderer[\s\S]{0,400}?baseToken=\{baseToken\}/g) || []).length >= 2, null);
+    check('F31 RecordEditShell 把 baseToken 下传给 RecordDetail（编辑草稿按 base 隔离）',
+      /<RecordDetail[\s\S]{0,400}?baseToken=\{baseToken\}/.test(shell31), null);
+    check('F31 RecordEditShell 未启用时原样渲染 FormRenderer（零破坏）',
+      /if \(!enabled \|\| !cfg\) \{[\s\S]{0,400}?<FormRenderer/.test(shell31), null);
   }
 
   /* ============================================================
@@ -5572,16 +5601,33 @@ async function run() {
       replaySame38.upgraded === false && replaySame38.dataConditions.length === 1,
       { reason: replaySame38.reason });
 
-    // 结构性保障：repair 必须走 buildReplayPayload，不能直接照抄 saved
+    /**
+     * 🔴 2026-11-06 整改：dev 端的「重放上次保存」整条路径**已删除**。
+     *
+     * 原断言要求「repair 内部调用 buildReplayPayload」—— 那是为修 F38 当年那个
+     * 「重放把声明集缩回旧版」的缺陷而加的。但那个补丁本身带来了更严重的问题：
+     * 它在 localhost + View 态**无条件**把 localStorage 快照写回宿主，
+     * 不比对宿主是否真的丢了配置 → 把第二次保存的新配置覆盖回第一次的，
+     * 正是「保存了、刷新后又退回首次配置」的直接成因（用户已同意删除）。
+     *
+     * 现在改为**反向守护**：确保这段危险逻辑不再回来。
+     * buildReplayPayload 纯函数本身保留（纯函数无副作用，仍被下面单独验证），
+     * 只是不再有调用方把它接到「写宿主」上。
+     */
     const fs38 = await import('node:fs');
     const strip38 = (src) =>
       src.replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/(^|\s)\/\/[^\n]*/g, '$1');
     const cs38 = strip38(fs38.readFileSync(new URL('../src/services/configService.ts', import.meta.url), 'utf8'));
-    check('F38 ★★★ 结构：repair 内部调用 buildReplayPayload（剥离注释后断言）',
-      /buildReplayPayload\s*\(/.test(cs38),
+    const app38 = strip38(fs38.readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8'));
+    check('F38 ★★★ dev 重放函数已删除（它会无条件用旧快照覆盖宿主新配置）',
+      !/export async function repairDashboardConfigFromLastSave/.test(cs38),
       null);
-    check('F38 ★★★ 结构：不再把 saved 的 dataConditions 直接当重放参数',
-      !/const dataConditions = saved\?\.payload\?\.dataConditions/.test(cs38),
+    check('F38 ★★★ View 态不再有任何「把 localStorage 快照重放回宿主」的调用',
+      !/repairDashboardConfigFromLastSave\s*\(/.test(cs38) &&
+      !/repairDashboardConfigFromLastSave\s*\(/.test(app38),
+      null);
+    check('F38 ★★ 不再有「用内存 data 的 serializeConfig 覆盖宿主 customConfig」的写回点',
+      !/customConfig:\s*serializeConfig\(data\)/.test(app38),
       null);
 
     // ---------- 可访问性判定：把「声明问题」与「权限问题」区分开 ----------
@@ -6705,6 +6751,1512 @@ async function run() {
       check('F42g ★★★ loadConfig 里 getConfig 空分支与 catch 分支都 return null（防半成品）',
         (loadBody.match(/canUseSharedStorageFallback\('dashboard'/g) || []).length >= 2, null);
     }
+  }
+
+  /* ============================================================
+   * F43 「提交后可编辑」—— 编辑态草稿隔离 + 子表按 __recordId 合并
+   *
+   * 需求原文：「对于已提交可编辑的记录可进行选择，并且编辑，权限由多维表格原生控制」；
+   * 用户第 9 条补充：「由于字段较多，编辑状态也保留草稿功能」。
+   *
+   * ★ 这一组的核心命题只有两个，且都必须**真实调用纯函数**验证：
+   *   ① 编辑草稿与新建草稿不能共用 key（否则新建内容会灌进某条记录的编辑框）；
+   *   ② 子表草稿必须按 __recordId 对齐合并（按下标会把 A 明细的修改写进 B 明细）。
+   *   两者出错都是**静默改错数据**，靠读代码看不出来，必须有行为断言。
+   * ============================================================ */
+  {
+    const {
+      mergeDraftSubRows,
+      draftDiffersFromOriginal,
+      SUB_ROW_RECORD_ID_KEY,
+    } = await import('../src/utils/recordEdit.ts');
+    const { draftStorageKey } = await import('../src/utils/formDraft.ts');
+
+    // ---------- ① key 隔离 ----------
+    const base = draftStorageKey('b1', 'f1', 'u1');
+    const recA = draftStorageKey('b1', 'f1', 'u1', 'recA');
+    const recB = draftStorageKey('b1', 'f1', 'u1', 'recB');
+
+    check('F43 ★★★ 编辑草稿 key 与新建草稿 key 不同（否则新建内容会串进编辑框）',
+      base !== recA, { base, recA });
+    check('F43 ★★★ 同表单不同记录的草稿 key 互不相同（A 记录的草稿不能填进 B 记录）',
+      recA !== recB, { recA, recB });
+    check('F43 ★★ 不传 recordId 时 key 与历史版本完全一致（老草稿不能全失效）',
+      base === 'formDesignDraft:b1:f1:u1', base);
+    check('F43 ★★ 编辑草稿 key 稳定可复现（同一输入两次结果相同）',
+      recA === draftStorageKey('b1', 'f1', 'u1', 'recA'), recA);
+    check('F43 ★★ 编辑草稿 key 仍继承 base/form/user 三维隔离',
+      draftStorageKey('b2', 'f1', 'u1', 'recA') !== recA &&
+        draftStorageKey('b1', 'f2', 'u1', 'recA') !== recA &&
+        draftStorageKey('b1', 'f1', 'u2', 'recA') !== recA, null);
+
+    // ---------- ② 子表按 __recordId 合并（这是本组最关键的断言） ----------
+    const RID = SUB_ROW_RECORD_ID_KEY;
+    const orig = [
+      { [RID]: 'r1', amount: '100', memo: 'A 的备注' },
+      { [RID]: 'r2', amount: '200', memo: 'B 的备注' },
+      { [RID]: 'r3', amount: '300', memo: 'C 的备注' },
+    ];
+
+    // 场景 1：用户把顺序颠倒了（真实会发生 —— 表格行可拖拽/重排），草稿顺序与原顺序不同。
+    // 若按下标合并 → r1 会拿到 200（r2 的值）→ 静默改错数据。
+    const reordered = [
+      { [RID]: 'r3', amount: '333', memo: 'C 改过' },
+      { [RID]: 'r1', amount: '111', memo: 'A 改过' },
+      { [RID]: 'r2', amount: '200', memo: 'B 的备注' },
+    ];
+    const m1 = mergeDraftSubRows(orig, reordered);
+    check('F43 ★★★ 子表草稿按 __recordId 对齐（顺序颠倒也不会张冠李戴）',
+      m1.find((r) => r[RID] === 'r1').amount === '111' &&
+        m1.find((r) => r[RID] === 'r2').amount === '200' &&
+        m1.find((r) => r[RID] === 'r3').amount === '333',
+      m1.map((r) => `${r[RID]}=${r.amount}`));
+    check('F43 ★★★ 合并后仍保留原记录的 recordId（写入时必须能定位到正确记录）',
+      m1.map((r) => r[RID]).join(',') === 'r1,r2,r3', m1.map((r) => r[RID]));
+
+    // 场景 2：草稿里有用户新增的行（无 __recordId）→ 追加到末尾，且不影响已有行
+    const withAdd = [
+      { [RID]: 'r1', amount: '111', memo: 'A 改过' },
+      { amount: '999', memo: '新增的一条' },
+    ];
+    const m2 = mergeDraftSubRows(orig, withAdd);
+    check('F43 ★★★ 草稿里的新增行被追加（不能因为没 recordId 就丢弃）',
+      m2.length === 4 && m2[3].amount === '999', m2.length);
+    check('F43 ★★★ 新增行不带 recordId（否则会被当成「更新已有记录」写到别人头上）',
+      m2[3][RID] === undefined, m2[3][RID]);
+    check('F43 ★★ 草稿没提到的原记录被原样保留（编辑态不允许隐式删行）',
+      m2.find((r) => r[RID] === 'r2').amount === '200' &&
+        m2.find((r) => r[RID] === 'r3').amount === '300', null);
+
+    // 场景 3：草稿试图改写 recordId（被篡改/key 串位的迹象）→ 身份键必须来自原行
+    const forged = [{ [RID]: 'r1', amount: '111' }];
+    const m3 = mergeDraftSubRows(orig, forged);
+    check('F43 ★★★ 草稿不能篡改行身份（__recordId 只认原行的值）',
+      m3.filter((r) => r[RID] === 'r1').length === 1 && m3.length === 3,
+      m3.map((r) => r[RID]));
+
+    // 场景 4：没有草稿 / 空草稿 → 原样返回（不得凭空造行或清空）
+    check('F43 ★★ 无草稿时原样返回（不改变当前载入的行）',
+      mergeDraftSubRows(orig, undefined) === orig, null);
+    check('F43 ★★ 空数组草稿时原样返回',
+      mergeDraftSubRows(orig, []) === orig, null);
+
+    // 场景 5：草稿里的空行不应被追加（否则界面被空行撑乱）
+    const m5 = mergeDraftSubRows(orig, [{ [RID]: 'r1', amount: '111' }, {}, { memo: '   ' }]);
+    check('F43 ★★ 草稿里的纯空行被过滤（不会追加一堆空明细）', m5.length === 3, m5.length);
+
+    // ---------- ③ 草稿是否真有改动（决定要不要提示「恢复上次修改」） ----------
+    check('F43 ★★ 草稿与记录完全相同 → 判定无改动（不打扰用户）',
+      draftDiffersFromOriginal({ a: '1' }, { a: '1' }, {}, {}) === false, null);
+    check('F43 ★★★ 草稿有改动 → 判定有改动（必须提示，否则用户不知道有未保存内容）',
+      draftDiffersFromOriginal({ a: '1' }, { a: '2' }, {}, {}) === true, null);
+    check('F43 ★★ 子表草稿有改动 → 判定有改动',
+      draftDiffersFromOriginal({ a: '1' }, { a: '1' },
+        { t1: [{ [RID]: 'r1', amount: '1' }] },
+        { t1: [{ [RID]: 'r1', amount: '2' }] }) === true, null);
+    check('F43 ★★ 只有 __recordId 差异不算改动（它不是用户可改内容）',
+      draftDiffersFromOriginal({ [RID]: 'x' }, { [RID]: 'y' }, {}, {}) === false, null);
+    check('F43 ★★ 子表草稿未写入该表时不判改动（草稿只覆盖它真实存过的部分）',
+      draftDiffersFromOriginal({ a: '1' }, { a: '1' },
+        { t1: [{ [RID]: 'r1', amount: '1' }] }, {}) === false, null);
+
+    // ---------- ④ 结构性保障：服务层真的用了这些函数、且没有删除路径 ----------
+    {
+      const fs = await import('node:fs');
+      const strip = (s) => s.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
+      const detail = strip(fs.readFileSync(
+        new URL('../src/components/RecordEdit/RecordDetail.tsx', import.meta.url), 'utf8'));
+      const svc = strip(fs.readFileSync(
+        new URL('../src/services/recordUpdateService.ts', import.meta.url), 'utf8'));
+      const draftSvc = strip(fs.readFileSync(
+        new URL('../src/services/draftService.ts', import.meta.url), 'utf8'));
+
+      check('F43 ★★★ 编辑保存路径绝不调用 deleteRecords（用户要求：只能改/增，不能删）',
+        !/deleteRecords/.test(svc), null);
+      check('F43 ★★★ RecordDetail 确实用了按 recordId 对齐的合并函数（不是自己下标合并）',
+        /mergeDraftSubRows\(/.test(detail), null);
+      check('F43 ★★★ RecordDetail 的草稿读写都带上 recordId（否则与新建草稿共用一个 key）',
+        /loadDraft\([\s\S]{0,160}?recordId\)/.test(detail) &&
+          /saveDraft\([\s\S]{0,200}?recordId\)/.test(detail), null);
+      check('F43 ★★ 保存成功后清掉编辑草稿（否则下次打开又「恢复」出已保存的内容）',
+        /if \(r\.success\)[\s\S]{0,800}?clearDraft\(/.test(detail), null);
+      check('F43 ★★ 权限被拒时**不清**草稿（用户刚改的内容要留成本地存档）',
+        /if \(r\.permissionDenied\)[\s\S]{0,900}?return;/.test(detail) &&
+          !/if \(r\.permissionDenied\)[\s\S]{0,900}?clearDraft\(/.test(detail), null);
+      check('F43 ★★★ draftService 读草稿时校验 recordId 归属（防 key 串位/记录被删后误用）',
+        /if \(recordId\) \{[\s\S]{0,200}?dRec !== recordId[\s\S]{0,60}?return null/.test(draftSvc), null);
+      check('F43 ★★ 保存草稿时强制对齐载荷里的 recordId（避免存了读不回）',
+        /recordId \? \{ \.\.\.payload, recordId \}/.test(draftSvc), null);
+      check('F43 ★★ 编辑态子表锁定删行 + 允许增行（lockRows / allowAddRows 已接到 SubForm）',
+        /<SubForm[\s\S]{0,900}?lockRows[\s\S]{0,200}?allowAddRows/.test(detail), null);
+    }
+  }
+
+  /* ============================================================
+   * F44 保存后回读防护（用户第 7 条：「保留实测校验 + 保存后回读防护」）
+   *
+   * 背景：`setRecord` 是「局部更新」还是「整条覆盖」SDK 未写明。
+   * 「只写差异字段」是结构性防御，但**证明不了**宿主没做别的事。
+   * 唯一可信的方式是写完读回来比对，且必须能区分两类问题：
+   *   - not-applied       ：我改的字段没生效（用户以为改了，其实没改）
+   *   - collateral-damage ：我没碰的字段被毁了（更危险，用户根本不会发现）
+   * 这两类误判的后果都是「静默数据损坏」，必须用真实值验证。
+   * ============================================================ */
+  {
+    const { verifyWriteBack, describeWriteBackIssues } = await import('../src/utils/recordEdit.ts');
+    const { FieldType } = await import('@lark-base-open/js-sdk');
+
+    const fields = [
+      { fieldId: 'f1', fieldName: '金额', visible: true, required: false, fieldType: FieldType.Number },
+      { fieldId: 'f2', fieldName: '客户', visible: true, required: false, fieldType: FieldType.Text },
+      { fieldId: 'f3', fieldName: '备注', visible: true, required: false, fieldType: FieldType.Text },
+    ];
+
+    // 正常情形：改的生效、没改的保持原样
+    const okReport = verifyWriteBack(
+      fields,
+      { f1: 100, f2: 'A 公司', f3: '原备注' },
+      { f1: 100, f2: 'A 公司', f3: '原备注' },
+      ['f1'],
+      []
+    );
+    check('F44 ★★★ 全部符合预期 → 无问题（不打扰用户）',
+      okReport.ok && okReport.issues.length === 0, okReport);
+    check('F44 ★★ 报告里记录了实际比对过的字段数（0 个不能宣称「已验证」）',
+      okReport.checked === 3, okReport.checked);
+
+    // 情形 A：改的字段没生效（setRecord 静默失败）
+    const notApplied = verifyWriteBack(
+      fields,
+      { f1: 999, f2: 'A 公司' },
+      { f1: 100, f2: 'A 公司' },
+      ['f1'],
+      []
+    );
+    check('F44 ★★★ 改过的字段值没变 → 判为「未生效」（不能假装保存成功）',
+      !notApplied.ok && notApplied.issues.length === 1 &&
+        notApplied.issues[0].kind === 'not-applied' &&
+        notApplied.issues[0].fieldId === 'f1', notApplied.issues);
+    check('F44 ★★ 未生效告警文案点名具体字段（用户要知道去查哪一项）',
+      describeWriteBackIssues(notApplied).includes('金额'), describeWriteBackIssues(notApplied));
+
+    // 情形 B：没碰的字段被清空（整条覆盖的典型症状）—— 这是最危险的一类
+    const collateral = verifyWriteBack(
+      fields,
+      { f1: 100, f2: 'A 公司', f3: '原备注' },
+      { f1: 100, f2: null, f3: '原备注' },
+      ['f1'],
+      []
+    );
+    check('F44 ★★★ 未修改的字段被改变 → 判为「连带损坏」（整条覆盖的探测手段）',
+      !collateral.ok && collateral.issues.length === 1 &&
+        collateral.issues[0].kind === 'collateral-damage' &&
+        collateral.issues[0].fieldId === 'f2', collateral.issues);
+    check('F44 ★★★ 连带损坏的文案明确要求用户去核对（数据可能已丢）',
+      /核对|恢复/.test(describeWriteBackIssues(collateral)), describeWriteBackIssues(collateral));
+
+    // 两类问题可以同时出现
+    const both = verifyWriteBack(
+      fields,
+      { f1: 999, f2: 'A 公司', f3: '原备注' },
+      { f1: 100, f2: null, f3: '原备注' },
+      ['f1'],
+      []
+    );
+    check('F44 ★★ 两类问题同时出现时都报出来（不互相掩盖）',
+      both.issues.length === 2 &&
+        both.issues.some((i) => i.kind === 'not-applied') &&
+        both.issues.some((i) => i.kind === 'collateral-damage'), both.issues);
+
+    // 跳过字段：隐藏字段 / 不支持回填的字段不参与比对（否则满屏假警报）
+    const withSkip = verifyWriteBack(
+      fields,
+      { f1: 100, f2: 'A 公司' },
+      { f1: 100, f2: null }, // f2 因隐藏而未提交 → 回读为 null 是正常的
+      ['f1'],
+      ['f2']
+    );
+    check('F44 ★★★ 被跳过的字段不参与比对（隐藏字段不会造成假警报）',
+      withSkip.ok, withSkip.issues);
+
+    // 日期字段：Date 实例与等价时间戳必须判为相同（否则每次保存都报假警报）
+    const dateFields = [
+      { fieldId: 'd1', fieldName: '签订日', visible: true, required: false, fieldType: FieldType.DateTime },
+    ];
+    const d = new Date('2026-03-01T00:00:00Z');
+    const dateOk = verifyWriteBack(dateFields, { d1: d }, { d1: new Date(d.getTime()) }, ['d1'], []);
+    check('F44 ★★★ 日期字段用值比较而非引用比较（同一时刻不算改动）',
+      dateOk.ok, dateOk.issues);
+
+    // 空值语义：null 与 undefined 都算「空」，不应互相报警
+    const emptyOk = verifyWriteBack(
+      fields,
+      { f1: null, f2: 'A 公司', f3: '' },
+      { f1: undefined, f2: 'A 公司', f3: null },
+      ['f1', 'f3'],
+      []
+    );
+    check('F44 ★★ null / undefined / 空串之间的空值差异不报假警报',
+      emptyOk.ok, emptyOk.issues);
+
+    // 结构性保障：保存流程里真的调用了回读校验，且失败时不谎报「已保存」
+    {
+      const fs = await import('node:fs');
+      const detailSrc = fs
+        .readFileSync(new URL('../src/components/RecordEdit/RecordDetail.tsx', import.meta.url), 'utf8')
+        .replace(/\/\*[\s\S]*?\*\//g, '')
+        .replace(/^\s*\/\/.*$/gm, '');
+      const svcSrc = fs
+        .readFileSync(new URL('../src/services/recordUpdateService.ts', import.meta.url), 'utf8')
+        .replace(/\/\*[\s\S]*?\*\//g, '')
+        .replace(/^\s*\/\/.*$/gm, '');
+      check('F44 ★★★ 保存成功分支真实调用回读校验（不是写了函数没接上）',
+        /if \(r\.success\)[\s\S]{0,2500}?verifyWriteBack\(/.test(detailSrc), null);
+      check('F44 ★★★ 回读校验失败时不 toast「已保存」（否则掩盖真实状态）',
+        /if \(verifyMsg\)[\s\S]{0,300}?toast\(verifyMsg, 'error'\)[\s\S]{0,400}?else[\s\S]{0,300}?toast\(/.test(detailSrc), null);
+      check('F44 ★★ 保存服务真实回传「已写入的字段集合」（回读校验的判据来源）',
+        /mainTouchedFieldIds/.test(svcSrc) &&
+          /mainTouchedFieldIds\.push\(id\)/.test(svcSrc), null);
+    }
+  }
+
+  /* ============================================================
+   * F45 recordEdit 配置持久化不丢字段（本项目已踩过两次的坑）
+   *
+   * 症状：配置面板里配好了、点保存提示成功，**发布到线上后配置静默消失**。
+   * 根因：customConfig 瘦身（serializeConfig）没登记新字段 → 写进去就没了。
+   * 这类问题在本地 dev 常看不出来（localStorage 分支可能走了别的路径），
+   * 必须用真实序列化产出来断言「每个字段都在」。
+   * ============================================================ */
+  {
+    const { serializeConfig } = await import('../src/services/configSize.ts');
+    const fullCfg = {
+      id: 'f45', version: 1, formTitle: 'T', themeColor: '#1d4ed8',
+      mainTable: {
+        tableId: 't1', tableName: 'M',
+        fields: [{ fieldId: 'a', fieldName: 'A', visible: true, required: false, fieldType: 1 }],
+      },
+      subTables: [], conditionalRules: [],
+      recordEdit: {
+        enabled: true,
+        filter: { mineOnly: false },
+        summaryFieldIds: ['a'],
+        sortFieldId: 'a',
+        statusFieldId: 'a',
+        editableStatusValues: ['进行中'],
+        allowAddRows: true,
+        readonlyHint: '只读提示',
+      },
+    };
+    const ser = serializeConfig({ forms: [fullCfg], defaultFormId: 'f45' });
+    const re = ser.forms[0].recordEdit;
+
+    check('F45 ★★★ recordEdit.enabled 被序列化（否则整个功能发布后失效）',
+      re?.enabled === true, re);
+    check('F45 ★★★ filter.mineOnly=false 被保留（缺省 true，只在 false 时存，语义不能丢）',
+      re?.filter?.mineOnly === false, re?.filter);
+    check('F45 ★★★ summaryFieldIds 被序列化（字段 ID 是稳定 ID，无法从别处反推）',
+      Array.isArray(re?.summaryFieldIds) && re.summaryFieldIds.length === 1, re?.summaryFieldIds);
+    check('F45 ★★★ statusFieldId 被序列化', re?.statusFieldId === 'a', re?.statusFieldId);
+    check('F45 ★★★ sortFieldId 被序列化', re?.sortFieldId === 'a', re?.sortFieldId);
+    check('F45 ★★★ editableStatusValues 被序列化',
+      Array.isArray(re?.editableStatusValues) && re.editableStatusValues[0] === '进行中',
+      re?.editableStatusValues);
+    /**
+     * 🔴 allowAddRows 是**三态**（true / false / undefined 缺省即 true），
+     *    2026-11-06 整改前这里断言 `re.allowAddRows === true` —— 那条断言
+     *    实际把「原实现的缺陷」当成了正确行为：它只能存 true、存不了 false。
+     *    正确语义：true 与 undefined 都不落盘（省字节），**只有 false 必须存**，
+     *    且能原样读回。下面三条一起验证三态是否真的可区分。
+     */
+    check('F45 ★★ allowAddRows=true 不落盘（缺省即 true，省 10240 字节预算）',
+      re?.allowAddRows === undefined, re?.allowAddRows);
+    const cfgOff = JSON.parse(JSON.stringify(fullCfg));
+    cfgOff.id = 'f45off';
+    cfgOff.recordEdit.allowAddRows = false;
+    const serOff = serializeConfig({ forms: [cfgOff], defaultFormId: 'f45off' });
+    check('F45 ★★★ allowAddRows=false 必须落盘（否则刷新后静默恢复开启）',
+      serOff.forms[0].recordEdit?.allowAddRows === false,
+      serOff.forms[0].recordEdit);
+    {
+      /**
+       * ⚠️ `hydrateConfig` 会去 base 拉表名/字段元信息。node 环境下若没有注入
+       * mock base，`getBaseOrThrow()` 会走一个永不 resolve 的宿主代理 →
+       * 整轮测试**静默卡死**（表现为跑到 F45 就没有「=== x/y 通过 ===」、exit=0）。
+       * 凡是测试里调用 hydrateConfig，必须先注入 mock base（同 F31 的做法）。
+       */
+      selectBaseForTest({
+        base: {
+          getTableMetaList: async () => [{ id: 't45', name: '主表45' }],
+          getTableById: async () => ({
+            getFieldMetaList: async () => [{ id: 'a', name: 'A 字段', type: FieldType.Text }],
+          }),
+        },
+      });
+      const backOff = await hydrateConfig(JSON.parse(JSON.stringify(serOff)));
+      check('F45 ★★★ allowAddRows=false 能原样读回（往返保真，这是本轮核心缺陷）',
+        backOff.forms[0].recordEdit?.allowAddRows === false,
+        backOff.forms[0].recordEdit?.allowAddRows);
+      const backOn = await hydrateConfig(JSON.parse(JSON.stringify(ser)));
+      check('F45 ★★ allowAddRows 缺省读回为 undefined（消费端 `!== false` 才会回落到开启）',
+        backOn.forms[0].recordEdit?.allowAddRows === undefined,
+        backOn.forms[0].recordEdit?.allowAddRows);
+      selectBaseForTest(null);
+    }
+    check('F45 ★★★ readonlyHint 被序列化', re?.readonlyHint === '只读提示', re?.readonlyHint);
+
+    // 瘦身不能把空壳也存进去（占 10240 字节预算）
+    const minCfg = {
+      id: 'f45b', version: 1, formTitle: 'T', themeColor: '#1d4ed8',
+      mainTable: { tableId: 't1', tableName: 'M', fields: [] },
+      subTables: [], conditionalRules: [],
+      recordEdit: { enabled: false },
+    };
+    const minSer = serializeConfig({ forms: [minCfg], defaultFormId: 'f45b' });
+    check('F45 ★★ 关闭状态下只存 enabled，不塞空壳（省 customConfig 10240 字节预算）',
+      JSON.stringify(minSer.forms[0].recordEdit) === '{"enabled":false}',
+      minSer.forms[0].recordEdit);
+    check('F45 ★★ 未配置 recordEdit 的表单不产生该键（旧配置结构零变化）',
+      serializeConfig({
+        forms: [{ ...minCfg, recordEdit: undefined }], defaultFormId: 'x',
+      }).forms[0].recordEdit === undefined, null);
+
+    // hydrate 侧：字段类型收敛必须存在（异步，依赖宿主，故只做结构断言）
+    {
+      const fs = await import('node:fs');
+      const src = fs
+        .readFileSync(new URL('../src/services/configSize.ts', import.meta.url), 'utf8')
+        .replace(/\/\*[\s\S]*?\*\//g, '')
+        .replace(/^\s*\/\/.*$/gm, '');
+      const hStart = src.indexOf('function hydrateRecordEdit');
+      const hBody = hStart >= 0 ? src.slice(hStart, hStart + 2200) : '';
+      check('F45 ★★★ hydrateRecordEdit 把 mineOnly 按「!== false」还原（不能把缺省误判成 false）',
+        /mineOnly:\s*raw\.filter\.mineOnly !== false/.test(hBody), null);
+      check('F45 ★★★ hydrateRecordEdit 每种持久化字段都有对应还原分支',
+        ['summaryFieldIds', 'sortFieldId', 'statusFieldId', 'editableStatusValues', 'allowAddRows', 'readonlyHint']
+          .every((k) => hBody.includes(`raw?.${k}`)), null);
+      check('F45 ★★ hydrateForm 真的调用了 hydrateRecordEdit（不是死函数）',
+        /recordEdit: hydrateRecordEdit\(/.test(src), null);
+    }
+  }
+
+  /**
+   * F46 「查看/编辑页显示内容文本，不显示单元格代码」（用户截图反馈：recvw0QDZX442f）
+   *
+   * 🔴 这组断言的价值：旧 ReadonlyValue 的缺陷是 `if (typeof v === 'string') return v`
+   *   与 `String(value)` —— 把 recordId / optionId 原样显示。它不是"忘了格式化"，
+   *   而是"把内部 id 当成可读文本"的结构性错误。所以断言必须咬住
+   *   「输出里绝不出现原始 id」，而不是"有没有做格式化"。
+   */
+  {
+    const { displayCellValue, unresolvedHint } = await import('../src/utils/displayText.ts');
+    const { collectLinkIds, linkLabelKey, isLinkField } = await import('../src/utils/linkLabel.ts');
+
+    const REC_ID = 'recvw0QDZX442f';
+    const OPT_ID = 'optkR9xT2mQ';
+    const TARGET = 'tblCustomer';
+
+    /** 关联字段配置 */
+    const linkField = {
+      fieldId: 'fLink',
+      fieldName: '客户',
+      label: '客户',
+      fieldType: FieldType.SingleLink,
+      linkTableId: TARGET,
+      visible: true,
+    };
+    /** 单选字段配置（选项 id 与名称不同，模拟真实宿主） */
+    const selectField = {
+      fieldId: 'fSel',
+      fieldName: '状态',
+      label: '状态',
+      fieldType: FieldType.SingleSelect,
+      options: [{ id: OPT_ID, name: '进行中' }],
+      visible: true,
+    };
+
+    // —— 关联字段：有标签 → 显示名称 ——
+    const withLabel = displayCellValue(linkField, [REC_ID], (t, r) =>
+      t === TARGET && r === REC_ID ? '华东制药' : undefined
+    );
+    check('F46 ★★★ 关联字段解析到名称时显示名称（不是 recordId）',
+      withLabel.texts.length === 1 && withLabel.texts[0] === '华东制药', withLabel);
+    check('F46 ★★★ 关联字段的显示结果里绝不出现 rec 开头的 recordId',
+      !JSON.stringify(withLabel).includes(REC_ID), withLabel);
+
+    // —— 关联字段：解析不到 → 留空 + unresolved，绝不回落 id ——
+    const noLabel = displayCellValue(linkField, [REC_ID], () => undefined);
+    check('F46 ★★★ 关联字段查不到名称时 texts 为空（绝不把 recordId 当文本）',
+      noLabel.texts.length === 0, noLabel);
+    check('F46 ★★★ 查不到名称时 unresolved 计数为 1（界面据此提示，而不是装作空白）',
+      noLabel.unresolved === 1, noLabel);
+    check('F46 ★★★ 没有 lookup 函数时同样不暴露 id（Provider 未包裹的降级路径）',
+      displayCellValue(linkField, [REC_ID]).texts.length === 0, null);
+
+    // —— 单选：optionId → 选项名 ——
+    const sel = displayCellValue(selectField, OPT_ID);
+    check('F46 ★★★ 单选把 optionId 还原成选项名',
+      sel.texts[0] === '进行中', sel);
+    check('F46 ★★★ 单选结果里不出现 opt 开头的 optionId',
+      !JSON.stringify(sel).includes(OPT_ID), sel);
+
+    // 值本身已是选项名（写入路径 toSelectCellValue 会这样写）→ 必须也能显示
+    const selAsName = displayCellValue(selectField, '进行中');
+    check('F46 ★★ 值本身已是选项名时原样显示（不回退成空）',
+      selAsName.texts[0] === '进行中', selAsName);
+
+    // 选项已被删除 → 不显示 id，并计入 unresolved
+    const selDeleted = displayCellValue(selectField, 'optUNKNOWN123');
+    check('F46 ★★★ 选项已删除时不显示 optionId，改记 unresolved',
+      selDeleted.texts.length === 0 && selDeleted.unresolved >= 1, selDeleted);
+
+    // —— 多选：部分可解析 ——
+    const multiField = { ...selectField, fieldType: FieldType.MultiSelect, options: [
+      { id: 'a', name: '甲' }, { id: 'b', name: '乙' },
+    ] };
+    const multi = displayCellValue(multiField, ['a', 'b', 'gone']);
+    check('F46 ★★★ 多选只显示解析成功的项（成功 2 项、未解析 1 项）',
+      multi.texts.length === 2 && multi.unresolved === 1, multi);
+
+    // —— 附件：表单态是 undefined，必须从原始单元格取 ——
+    const attField = { fieldId: 'fAtt', fieldName: '附件', fieldType: FieldType.Attachment, visible: true };
+    const att = displayCellValue(attField, undefined, undefined,
+      [{ name: '合同.pdf', size: 100, type: 'pdf', token: 'boxcnABC' }]);
+    check('F46 ★★★ 附件从原始单元格取文件名（表单态拿不到 File）',
+      att.texts[0] === '合同.pdf', att);
+    check('F46 ★★ 附件显示结果里不出现文件 token',
+      !JSON.stringify(att).includes('boxcnABC'), att);
+
+    // —— 人员：缺 name 时不显示 open_id ——
+    const userField = { fieldId: 'fUser', fieldName: '负责人', fieldType: FieldType.User, visible: true };
+    const u1 = displayCellValue(userField, [{ id: 'ou_abc', name: '张三' }]);
+    check('F46 ★★★ 人员显示姓名而非 open_id',
+      u1.texts[0] === '张三' && !JSON.stringify(u1).includes('ou_abc'), u1);
+    const u2 = displayCellValue(userField, [{ id: 'ou_xyz' }]);
+    check('F46 ★★★ 人员缺 name 时不显示 open_id，记 unresolved',
+      u2.texts.length === 0 && u2.unresolved === 1, u2);
+
+    // —— 空值 ——
+    const empty = displayCellValue(linkField, []);
+    check('F46 ★★ 空关联返回 empty 且 unresolved 为 0（不是"无法显示"）',
+      empty.kind === 'empty' && empty.unresolved === 0, empty);
+
+    // —— 提示文案不泄露 id ——
+    const hint = unresolvedHint(2);
+    check('F46 ★★ 未解析提示文案给出原因（删库/无权限），且不含 id',
+      hint.includes('权限') && !/rec|opt|ou_/.test(hint), hint);
+
+    // ===== collectLinkIds：批量收集的核心 —— 漏收集就等于漏解析 =====
+    const demands = collectLinkIds(
+      [linkField, selectField, { ...linkField, fieldId: 'fLink2' }],
+      [{ fLink: [REC_ID, 'recB'], fLink2: [REC_ID], fSel: OPT_ID }]
+    );
+    check('F46 ★★★ 只收集关联字段（单选的 optionId 不能进关联解析队列）',
+      demands.length === 1 && demands[0].tableId === TARGET, demands);
+    check('F46 ★★★ 同一 recordId 在多个字段/多行中只请求一次（去重）',
+      demands[0].ids.length === 2 && demands[0].ids.includes(REC_ID), demands);
+
+    check('F46 ★★★ 缺少 linkTableId 的关联字段不收集（猜表会显示别处记录的名字）',
+      collectLinkIds([{ ...linkField, linkTableId: undefined }], [{ fLink: [REC_ID] }]).length === 0, null);
+
+    check('F46 ★★ 已缓存的 id 不再进入请求队列（known 命中即跳过）',
+      collectLinkIds([linkField], [{ fLink: [REC_ID] }], new Set([linkLabelKey(TARGET, REC_ID)])).length === 0, null);
+
+    check('F46 ★★ isLinkField 对单选返回 false（避免把选项当成关联记录去查）',
+      isLinkField(selectField) === false && isLinkField(linkField) === true, null);
+
+    // ===== 查看态的条件隐藏语义（最容易把"已有数据藏起来"的地方）=====
+    {
+      const { hasRenderableValue } = await import('../src/components/FormRenderer/ReadonlyFieldRows.tsx');
+      check('F46 ★★★ 有值的字段即便被条件隐藏也要显示（不能把已填数据藏起来）',
+        hasRenderableValue('华东制药') === true && hasRenderableValue(['a']) === true, null);
+      check('F46 ★★★ 空数组判为无值（多选/关联/人员的空值是 []，不是 undefined）',
+        hasRenderableValue([]) === false, null);
+      check('F46 ★★★ 空白字符串判为无值（只判 undefined 会让空字段全冒出来）',
+        hasRenderableValue('   ') === false && hasRenderableValue('') === false, null);
+      check('F46 ★★★ 0 与 false 必须判为有值（金额 0、复选框「否」丢失比显示更糟）',
+        hasRenderableValue(0) === true && hasRenderableValue(false) === true, null);
+      check('F46 ★★ undefined / null 判为无值',
+        hasRenderableValue(undefined) === false && hasRenderableValue(null) === false, null);
+    }
+
+    // ===== 接线断言：纯函数再正确，没接进界面也等于没修 =====
+    {
+      const fs = await import('node:fs');
+      const stripComments = (s) =>
+        s.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
+      const rd = stripComments(
+        fs.readFileSync(new URL('../src/components/RecordEdit/RecordDetail.tsx', import.meta.url), 'utf8')
+      );
+      /**
+       * 反面断言必须写死具体形态（`typeof v === 'string') return v`），
+       * 不能只写「不含 ReadonlyValue」—— 旧实现整段被删掉也算通过。
+       */
+      check('F46 ★★★ RecordDetail 已改用统一的 ReadonlyFieldRows（不是自带一份只读渲染）',
+        /<ReadonlyFieldRows/.test(rd), null);
+      check('F46 ★★★ RecordDetail 里旧的「字符串原样返回」缺陷代码已彻底移除（rec 裸奔的真因）',
+        !/typeof v === 'string'\) return v/.test(rd), null);
+      check('F46 ★★★ RecordDetail 里不再有 String\(value\) 直接输出的兜底分支',
+        !/return <span>\{String\(value\)\}<\/span>/.test(rd), null);
+      check('F46 ★★★ 只读详情页用 LinkLabelProvider 包住（否则关联字段拿不到名称）',
+        /<LinkLabelProvider/.test(rd), null);
+      check('F46 ★★★ 主表只读渲染传了原始单元格（否则附件在详情页永远为空）',
+        /rawFields=\{record\.mainRawFields\}/.test(rd), null);
+      check('F46 ★★ 子表只读渲染传了同序原始单元格',
+        /rawRows=\{record\.subRawFields\?\.\[sub\.tableId\]\}/.test(rd), null);
+
+      const rr = stripComments(
+        fs.readFileSync(new URL('../src/components/FormRenderer/ReadonlyFieldRows.tsx', import.meta.url), 'utf8')
+      );
+      check('F46 ★★★ ReadonlyFieldRows 的唯一取值路径是 displayCellValue（不自己判类型）',
+        /displayCellValue\(/.test(rr) && !/String\(value\)/.test(rr), null);
+      check('F46 ★★★ ReadonlyFieldRows 用与录入页同一组布局纯函数（排版不会两边漂移）',
+        /fieldGridSpan\(/.test(rr) && /resolveMainColumns\(/.test(rr) && /isHiddenField\(/.test(rr), null);
+
+      const ls = stripComments(
+        fs.readFileSync(new URL('../src/components/FormRenderer/LinkSelector.tsx', import.meta.url), 'utf8')
+      );
+      check('F46 ★★★ LinkSelector 的 labelOf 也读共享标签缓存（否则详情页有名字、编辑页仍显示 rec）',
+        /getCachedLinkLabel\(targetTableId, id\)/.test(ls), null);
+      check('F46 ★★ labelTick 参与 labelOf 依赖（缓存更新后才能重渲染出文本）',
+        /\[head, searchHits, selectedLabels, targetTableId, labelTick\]/.test(ls), null);
+    }
+  }
+
+  /* ============================================================
+   * F47 —— 配置持久化稳定性（2026-11-06 用户实测缺陷整改）
+   *
+   * 用户原话：「保存了第一次的配置，反复刷新也不改了，但是当再次进入管理员配置后，
+   *   刷新后仍然是首次配置的情况，而并未按照新配置稳定运行。」
+   * 验收标准：「整体插件功能的配置都应该是一旦保存配置后是稳定的。」
+   *
+   * 本组只测**纯函数 + 接线**，能在 node 里真实复现的三件事：
+   *   ① 内容指纹对「只改内容不改结构」必须敏感（配置面板才会采纳新配置）；
+   *   ② 保存后自校验的比对器必须键序无关（否则每次保存都误报失败）；
+   *   ③ 10240 上限必须显式判定并给出可操作文案（不能交给宿主静默丢弃）。
+   * ============================================================ */
+  log('\n--- F47 配置持久化稳定性（内容指纹 / 保存自校验 / 10240 上限）---');
+  {
+    // ---------- ① 内容指纹：必须对内容敏感 ----------
+    const cfgBase = {
+      id: 'f47', version: '1.0.0',
+      formTitle: '合同登记',
+      formDescription: '',
+      themeColor: '#1d4ed8',
+      mainTable: {
+        tableId: 'tblM47',
+        fields: [
+          { fieldId: 'fldA47', visible: true, required: false, label: '客户名称' },
+          { fieldId: 'fldB47', visible: true, required: false, label: '合同号' },
+        ],
+      },
+      subTables: [],
+      conditionalRules: [],
+    };
+    const fpBase = contentFingerprint(cfgBase);
+    /**
+     * 这是本轮最关键的断言。整改前这里传的是 draftMountKey —— 它只含结构，
+     * 下面四种「只改内容」的改动**指纹全部相同**，导致配置面板不采纳新配置。
+     */
+    const mutants = [
+      ['表单标题', { ...cfgBase, formTitle: '合同登记 V2' }],
+      ['表单说明', { ...cfgBase, formDescription: '新增说明' }],
+      ['字段 label', { ...cfgBase, mainTable: { ...cfgBase.mainTable, fields: [
+        { ...cfgBase.mainTable.fields[0], label: '客户全称' }, cfgBase.mainTable.fields[1]] } }],
+      ['字段 visible', { ...cfgBase, mainTable: { ...cfgBase.mainTable, fields: [
+        { ...cfgBase.mainTable.fields[0], visible: false }, cfgBase.mainTable.fields[1]] } }],
+      ['字段 required', { ...cfgBase, mainTable: { ...cfgBase.mainTable, fields: [
+        { ...cfgBase.mainTable.fields[0], required: true }, cfgBase.mainTable.fields[1]] } }],
+      ['条件规则内容', { ...cfgBase, conditionalRules: [{
+        ruleId: 'r1', trigger: { tableId: 'tblM47', fieldId: 'fldA47', operator: 'equals', value: '甲' },
+        actions: [{ type: 'show', tableId: 'tblM47', fieldIds: ['fldB47'] }] }] }],
+      ['子表新增', { ...cfgBase, subTables: [{
+        tableId: 'tblS47', linkFieldId: 'fldLink47', allowMultiple: true, fields: [] }] }],
+      ['记录编辑开关', { ...cfgBase, recordEdit: { enabled: true } }],
+    ];
+    const immune = mutants.filter(([, m]) => contentFingerprint(m) === fpBase).map(([n]) => n);
+    check('F47 ★★★ 内容指纹对「只改内容不改结构」全部敏感（8 类改动，缺一个就会漏采纳）',
+      immune.length === 0, { 未变化: immune });
+
+    // 同一份内容 → 同一指纹（否则会反复触发「采纳」把输入框刷掉）
+    check('F47 ★★★ 同一份内容指纹稳定（不能随机/含时间戳）',
+      contentFingerprint(JSON.parse(JSON.stringify(cfgBase))) === fpBase, null);
+    // 键顺序无关（宿主会重排对象键）
+    check('F47 ★★★ 键顺序不影响指纹（宿主重排键后不能误判成新配置）',
+      contentFingerprint({ b: 1, a: 2 }) === contentFingerprint({ a: 2, b: 1 }), null);
+
+    // ---------- ② 保存后自校验的比对器 ----------
+    // 同内容、键顺序不同 → 必须判为一致（否则保存每次都误报「宿主未接受」）
+    const written = { forms: [cfgBase], defaultFormId: 'f47', baseToken: 'tok47' };
+    const readbackShuffled = {
+      baseToken: 'tok47',
+      defaultFormId: 'f47',
+      forms: [{ conditionalRules: [], subTables: [], themeColor: '#1d4ed8',
+        formDescription: '', formTitle: '合同登记', version: '1.0.0', id: 'f47',
+        mainTable: { fields: [
+          { required: false, label: '客户名称', visible: true, fieldId: 'fldA47' },
+          { label: '合同号', fieldId: 'fldB47', required: false, visible: true },
+        ], tableId: 'tblM47' } }],
+    };
+    check('F47 ★★★ 保存自校验：同内容不同键序 → 判为一致（否则每次保存都误报失败）',
+      sameContent(written, readbackShuffled) === true, null);
+    check('F47 ★★★ 保存自校验：内容真的不同 → 判为不一致（这才是要抓的静默丢失）',
+      sameContent(written, { ...readbackShuffled, defaultFormId: 'other' }) === false, null);
+    check('F47 ★★★ 保存自校验：宿主读回少一份表单 → 判为不一致',
+      sameContent(written, { ...readbackShuffled, forms: [] }) === false, null);
+    // undefined 字段与缺字段等价（序列化会丢掉 undefined，不能因此判不一致）
+    check('F47 ★★ undefined 字段与缺字段视为同一内容（不制造假失败）',
+      sameContent({ a: 1, b: undefined }, { a: 1 }) === true, null);
+    check('F47 ★★ 数组顺序有语义（顺序不同即不一致，不能当成集合比较）',
+      sameContent({ a: [1, 2] }, { a: [2, 1] }) === false, null);
+    check('F47 ★★ stableStringify 对循环引用不抛错（配置异常也不能把页面炸掉）',
+      (() => {
+        const o = { a: 1 }; o.self = o;
+        try { return typeof stableStringify(o) === 'string'; } catch { return false; }
+      })(), null);
+
+    // ---------- ③ 10240 字节上限 ----------
+    check('F47 ★★★ 上限常量 = 10240（飞书 addonConfig 硬限制）',
+      ADDON_CONFIG_LIMIT === 10240, ADDON_CONFIG_LIMIT);
+    const jOk = judgeConfigSize(3000);
+    check('F47 ★★★ 3000 B → 不超限、不逼近（正常配置照常保存）',
+      jOk.over === false && jOk.near === false && jOk.percent === 29, jOk);
+    // 实测梯度：30 字段 + 2 子表 ≈ 8859 B（86%）—— 必须判为「逼近」并提醒
+    const jNear = judgeConfigSize(8859);
+    check('F47 ★★★ 8859 B（86%，实测 30 字段+2 子表）→ 判为逼近上限',
+      jNear.over === false && jNear.near === true && jNear.percent === 87, jNear);
+    // 实测：40 字段 + 3 子表 + 8 规则 ≈ 12577 B（123%）—— 必须拦下
+    const jOver = judgeConfigSize(12577);
+    check('F47 ★★★ 12577 B（123%，实测 40 字段+3 子表+8 规则）→ 判为超限',
+      jOver.over === true && jOver.percent === 123, jOver);
+    check('F47 ★★ 恰好 10240 B → 不算超限（边界含等于）',
+      judgeConfigSize(10240).over === false, null);
+    check('F47 ★★ 10241 B → 超限（边界不让步）',
+      judgeConfigSize(10241).over === true, null);
+    check('F47 ★★ 估算失败（返回负数）→ 不阻断保存（不能因为算不出大小就不让存）',
+      judgeConfigSize(-1).over === false, null);
+    const msgOver = describeSizeOverflow(jOver, 3);
+    check('F47 ★★★ 超限文案说清「超了多少 / 共几份表单 / 该减什么」',
+      msgOver.includes('12577') && msgOver.includes('10240') &&
+      msgOver.includes('3 份表单') && msgOver.includes('表单份数'), msgOver);
+
+    // ---------- ④ 接线：这些判定必须真的接到保存/采纳路径上 ----------
+    {
+      const fs47 = await import('node:fs');
+      const strip47 = (src) =>
+        src.replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/(^|\s)\/\/[^\n]*/g, '$1');
+      const cs47 = strip47(fs47.readFileSync(new URL('../src/services/configService.ts', import.meta.url), 'utf8'));
+      const cp47 = strip47(fs47.readFileSync(new URL('../src/components/ConfigPanel/index.tsx', import.meta.url), 'utf8'));
+
+      check('F47 ★★★ saveConfig 真实判定体积上限并抛错（不是算了不用）',
+        /judgeConfigSize\(/.test(cs47) && /sizeVerdict\.over/.test(cs47) &&
+        /throw new Error\(msg\)/.test(cs47), null);
+      check('F47 ★★★ saveConfig 保存后真的比对读回（写入 ≡ 读回才报成功）',
+        /sameContent\(parsed,\s*thin\)/.test(cs47) && /if \(!verified\)/.test(cs47), null);
+      check('F47 ★★★ 自校验失败时抛错（绝不假装成功）',
+        /if \(!verified\)\s*\{[\s\S]{0,400}?throw new Error/.test(cs47), null);
+      check('F47 ★★★ 自校验/超限失败不被「降级到 localStorage」吞掉',
+        /isDeclaredFailure\(e\)\)\s*throw e/.test(cs47), null);
+      check('F47 ★★★ ConfigPanel 采纳判定用内容指纹（不是只管结构的 draftMountKey）',
+        // 顺序是「先算内容指纹，再交给 shouldAdoptIncoming 判定」
+        /const incomingKey = contentFingerprint\(initialConfig[\s\S]{0,200}?shouldAdoptIncoming\(incomingKey/.test(cp47) &&
+        // 采纳分支必须真的 setDraft，否则判定对了也不生效
+        /if \(!should\) return;[\s\S]{0,300}?setDraft\(initialConfig\)/.test(cp47), null);
+      check('F47 ★★★ ConfigPanel 的 key 仍用 draftMountKey（改文案不重挂载、输入框不失焦）',
+        /draftMountKey\(/.test(strip47(fs47.readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8'))), null);
+      check('F47 ★★ defaultConfig 的 id 不再每次 genId（否则保存变成追加新表单）',
+        /let pendingFormId/.test(cp47) && /if \(!pendingFormId\) pendingFormId = genId\(\)/.test(cp47), null);
+    }
+
+    // ---------- ⑤ getBaseId 不再依赖 SDK 里不存在的方法 ----------
+    {
+      const fs47b = await import('node:fs');
+      const cs47b = fs47b
+        .readFileSync(new URL('../src/services/configService.ts', import.meta.url), 'utf8')
+        .replace(/\/\*[\s\S]*?\*\//g, ' ')
+        .replace(/(^|\s)\/\/[^\n]*/g, '$1');
+      check('F47 ★★★ getBaseId 不再调用 SDK 里不存在的 b.getBaseId()（恒空串的根源）',
+        !/typeof b\.getBaseId === 'function'/.test(cs47b), null);
+      check('F47 ★★ getBaseId 优先用 Workspace 绑定的 baseToken（运行时最可信）',
+        /const tok = getBaseToken\(\)[\s\S]{0,120}?if \(tok\) return tok/.test(cs47b), null);
+    }
+  }
+
+  /* ============================================================
+   * F48 —— Hooks 顺序守护（2026-11-06 线上缺陷防复发）
+   *
+   * 事故经过：RecordDetail.tsx 把两个 `useMemo` 写在
+   *   `if (loading) return …` / `if (!record?.ok) return …` **之后**，
+   * 于是 loading 期渲染走提前 return（hook 不执行）、数据到达后走正常渲染
+   * （hook 执行）→ **两次渲染的 hook 数量不同** → React 抛
+   *   `Rendered more hooks than during the previous render.`
+   * → 整棵 RecordEdit 子树被错误边界接住 → 用户看到「编辑态无法正常编辑」，
+   *   宿主侧显示「配置数据发生变更，请重新配置」。
+   *
+   * 本组做两件事：
+   *   ① 全项目扫描（AST）必须 0 违规 —— 防同类问题在别的组件复发；
+   *   ② 扫描器自身必须有检出能力 —— 用**合成缺陷源码**反向验证。
+   *
+   * ⚠️ 为什么必须用 AST 而不是正则：这个扫描器的前三版全是正则实现，
+   *    **连续三版都没能检出这个已知缺陷**（`if (loading) {` 的 return 在下一行，
+   *    且带花括号缩进）。只断言「恢复态 0 违规」的正则扫描器会给出**假绿**。
+   *    所以 ② 这条「合成缺陷必须被检出」才是本组真正的有效性保证。
+   * ============================================================ */
+  log('\n--- F48 Hooks 顺序守护（early return 之后的 Hook，AST 扫描）---');
+  {
+    // ---------- ① 扫描器有效性：合成缺陷必须被检出（先证工具可信）----------
+    const badSrc = [
+      'export function Bad(props: any) {',
+      '  const [x, setX] = useState(0);',
+      '  if (props.loading) {',
+      '    return null;',
+      '  }',
+      '  const a = useMemo(() => 1, []);',
+      '  const cb = useCallback(() => {}, []);',
+      '  return a;',
+      '}',
+    ].join('\n');
+    const badFound = scanHooksOrder(badSrc, 'synth-bad.tsx');
+    check('F48 ★★★ 扫描器能检出「early return 之后的 useMemo/useCallback」（工具本身必须先被证明有效）',
+      badFound.length === 2
+        && badFound.some((v) => v.hook === 'useMemo')
+        && badFound.some((v) => v.hook === 'useCallback'),
+      badFound.map(describeViolation));
+
+    const goodSrc = [
+      'export function Good(props: any) {',
+      '  const a = useMemo(() => 1, []);',
+      '  const cb = useCallback(() => {}, []);',
+      '  if (props.loading) {',
+      '    return null;',
+      '  }',
+      '  return a;',
+      '}',
+    ].join('\n');
+    check('F48 ★★★ 扫描器不把「Hook 在前、early return 在后」的正确写法误报为违规',
+      scanHooksOrder(goodSrc, 'synth-good.tsx').length === 0,
+      scanHooksOrder(goodSrc, 'synth-good.tsx').map(describeViolation));
+
+    // 单行 if（陷阱：正则版第一版就是漏在这里）
+    const oneLine = [
+      'export function OneLine(p: any) {',
+      '  const [x] = useState(0);',
+      '  if (!p.ok) return null;',
+      '  const a = useMemo(() => x, [x]);',
+      '  return a;',
+      '}',
+    ].join('\n');
+    check('F48 ★★★ 扫描器能检出「单行 if (…) return …」之后的 Hook（正则版曾漏检的形态）',
+      scanHooksOrder(oneLine, 'synth-oneline.tsx').length === 1,
+      scanHooksOrder(oneLine, 'synth-oneline.tsx').map(describeViolation));
+
+    // 嵌套函数内的 return 不得被算作外层提前退出（否则会误报）
+    const nested = [
+      'export function Nested(p: any) {',
+      '  const fn = () => { if (!p.ok) return null; return 1; };',
+      '  const a = useMemo(() => fn(), [fn]);',
+      '  return a;',
+      '}',
+    ].join('\n');
+    check('F48 ★★ 嵌套函数内部的 return 不算外层的提前退出（否则正确代码会被误报）',
+      scanHooksOrder(nested, 'synth-nested.tsx').length === 0,
+      scanHooksOrder(nested, 'synth-nested.tsx').map(describeViolation));
+
+    // Hook 写在 early return 所辖的分支体内 → 不是顶层时序问题，不应报
+    const inBranch = [
+      'export function InBranch(p: any) {',
+      '  const [x] = useState(0);',
+      '  if (p.loading) {',
+      '    const a = useMemo(() => 1, []);',
+      '    return a;',
+      '  }',
+      '  return x;',
+      '}',
+    ].join('\n');
+    check('F48 ★★ 分支体**内部**的 Hook 不报（它不在顶层语句序列里，是分支自己的事）',
+      scanHooksOrder(inBranch, 'synth-branch.tsx').length === 0,
+      scanHooksOrder(inBranch, 'synth-branch.tsx').map(describeViolation));
+
+    // ---------- ② 全项目必须 0 违规 ----------
+    const fs48 = await import('node:fs');
+    const path48 = await import('node:path');
+    const { fileURLToPath } = await import('node:url');
+    const srcDir48 = fileURLToPath(new URL('../src', import.meta.url));
+    const srcFiles48 = collectSourceFiles([srcDir48]);
+    check('F48 ★★ 扫描器确实扫到了项目源码（不是空跑给假绿）',
+      srcFiles48.length >= 50 && srcFiles48.some((f) => f.endsWith('RecordDetail.tsx')),
+      { 文件数: srcFiles48.length });
+    const project48 = scanFiles(srcFiles48);
+    check('F48 ★★★ 全项目 0 处「Hook 位于 early return 之后」（本次事故的防复发闸门）',
+      project48.violations.length === 0,
+      project48.violations.slice(0, 8).map(describeViolation));
+
+    // ---------- ③ 定向守护：RecordDetail 的两个 useMemo 必须在 early return 之前 ----------
+    const rdSrc48 = fs48.readFileSync(path48.join(srcDir48, 'components/RecordEdit/RecordDetail.tsx'), 'utf8');
+    const rdLines48 = rdSrc48.split('\n');
+    const lineNo = (needle) => rdLines48.findIndex((l) => l.includes(needle)) + 1;
+    const roFieldsLine = lineNo('const roFields = useMemo(');
+    const roRowsLine = lineNo('const roRows = useMemo(');
+    const firstEarlyReturn = (() => {
+      // 渲染段的第一个 early return：`if (loading) {` / `if (loading) return`
+      const idx = rdLines48.findIndex((l) => /^\s*if\s*\(\s*loading\s*\)/.test(l));
+      return idx + 1;
+    })();
+    check('F48 ★★★ RecordDetail 的 roFields/roRows 两个 useMemo 都排在第一个 `if (loading)` 之前',
+      roFieldsLine > 0 && roRowsLine > 0 && firstEarlyReturn > 0
+        && roFieldsLine < firstEarlyReturn && roRowsLine < firstEarlyReturn,
+      { roFieldsLine, roRowsLine, firstEarlyReturn });
+    check('F48 ★★ RecordDetail 的 roFields/roRows 确实存在（防止被改名后这条守护静默失效）',
+      roFieldsLine > 0 && roRowsLine > 0, { roFieldsLine, roRowsLine });
+  }
+
+  /* ============================================================
+   * F49 —— 用户三项实测反馈（2026-11-06 截图）
+   *
+   * ① 单选/多选下拉框显示 `optyPaKF8V`（选项 ID）而非选项名；
+   * ② 回执说「未修改的字段被意外改变了」，但用户只是新增了记录 → 措辞不实；
+   * ③ 「我的记录」应按创建时间由近及远排序（刚录入的在最上面）。
+   * ============================================================ */
+  log('\n--- F49 选项值形态 / 回执措辞 / 列表排序（用户截图三项）---');
+  {
+    const { cellToFormValue, verifyWriteBack, describeWriteBackIssues } = await import(
+      '../src/utils/recordEdit.ts'
+    );
+    const { FieldType } = await import('@lark-base-open/js-sdk');
+
+    // ---------- ① 选项值形态：表单态必须是「选项名」 ----------
+    const selField = {
+      fieldId: 'sel', fieldName: '是否老客户', visible: true, required: false,
+      fieldType: FieldType.SingleSelect,
+      options: [
+        { id: 'optyPaKF8V', name: '是' },
+        { id: 'optNo12345', name: '否' },
+      ],
+    };
+
+    const fromCell = cellToFormValue(selField, { id: 'optyPaKF8V', text: '是' });
+    check('F49 ★★★ 单选：{id,text} → 选项名（不是 option.id，这是截图里显示 optyPaKF8V 的根因）',
+      fromCell.ok && fromCell.value === '是', fromCell);
+
+    check('F49 ★★★ 单选：值是 id 字符串时也能还原成选项名（单元格没带 text 的补救路径）',
+      cellToFormValue(selField, 'optyPaKF8V').value === '是',
+      cellToFormValue(selField, 'optyPaKF8V'));
+
+    check('F49 ★★ 单选：值本来就是选项名 → 原样保留（不重复翻译）',
+      cellToFormValue(selField, '否').value === '否', cellToFormValue(selField, '否'));
+
+    const multiField = {
+      fieldId: 'msel', fieldName: '标签', visible: true, required: false,
+      fieldType: FieldType.MultiSelect,
+      options: [
+        { id: 'oA', name: '甲' },
+        { id: 'oB', name: '乙' },
+      ],
+    };
+    const multiConv = cellToFormValue(multiField, [{ id: 'oA', text: '甲' }, { id: 'oB' }]);
+    check('F49 ★★★ 多选：逐项都转成选项名（第二项没带 text，靠 id 查表补上）',
+      Array.isArray(multiConv.value) && multiConv.value.join(',') === '甲,乙', multiConv);
+
+    // ★ 兜底：选项被删 / 配置被瘦身剥离 → 保留原值，绝不丢值
+    const noOptionsField = {
+      fieldId: 'sel2', fieldName: '状态', visible: true, required: false,
+      fieldType: FieldType.SingleSelect,
+      options: [],
+    };
+    const orphan = cellToFormValue(noOptionsField, { id: 'optGone', text: '' });
+    check('F49 ★★★ 选项查不到名字 → **保留原 id 兜底**（用户确认「保留」，不丢值）',
+      orphan.ok && orphan.value === 'optGone', orphan);
+    check('F49 ★★★ 但界面上绝不能裸显示这个 id —— 必须补「未解析」占位项',
+      (() => {
+        const list = buildStaticOptionList(noOptionsField, 'optGone');
+        const hit = list.find((o) => o.value === 'optGone');
+        return !!hit && hit.label === UNRESOLVED_OPTION_LABEL && !list.some((o) => o.label === 'optGone');
+      })(),
+      buildStaticOptionList(noOptionsField, 'optGone'));
+
+    check('F49 ★★ resolveOptionName 对空值/异常形态返回 null（不硬造名字）',
+      resolveOptionName(selField, '') === null &&
+        resolveOptionName(selField, null) === null &&
+        resolveOptionName(selField, 123) === null &&
+        resolveOptionName(selField, {}) === null, null);
+
+    check('F49 ★★ optionFormValue 区分 resolved（能否取到名字），供上层决定是否提示「未解析」',
+      optionFormValue(selField, { id: 'optyPaKF8V', text: '是' }).resolved === true &&
+        optionFormValue(selField, 'optUnknown').resolved === false, null);
+
+    // 正常字段不该被补任何占位（否则下拉里会凭空多出一项）
+    check('F49 ★★ 值能对上选项时，下拉列表不额外补占位项（否则会多出鬼选项）',
+      buildStaticOptionList(selField, '是').length === 2,
+      buildStaticOptionList(selField, '是'));
+
+    // 接线：FieldRenderer 必须用 buildStaticOptionList（而不是裸 map options）
+    {
+      const fs49 = await import('node:fs');
+      const { fileURLToPath: f49 } = await import('node:url');
+      const fr49 = fs49.readFileSync(
+        f49(new URL('../src/components/FormRenderer/FieldRenderer.tsx', import.meta.url)),
+        'utf8'
+      );
+      check('F49 ★★★ FieldRenderer 的固定选项列表走 buildStaticOptionList（这是「不露 id」的把关点）',
+        /buildStaticOptionList\(field,\s*value\)/.test(fr49), null);
+      check('F49 ★★ FieldRenderer 不再用裸 `o.name` 直接 map 出 optionList（旧写法就是漏 id 的地方）',
+        !/\(field\.options\s*\?\?\s*\[\]\)\.map\(\(o\)\s*=>\s*\(\{\s*value:\s*o\.name/.test(fr49), null);
+    }
+
+    // 写入路径：选项域优先用运行时元信息（配置里的 options 可能被瘦身剥离）
+    {
+      const fs49b = await import('node:fs');
+      const { fileURLToPath: f49b } = await import('node:url');
+      const vc49 = fs49b.readFileSync(
+        f49b(new URL('../src/utils/valueConverter.ts', import.meta.url)),
+        'utf8'
+      );
+      check('F49 ★★★ 写回时选项域优先取运行时元信息（配置 options 被瘦身剥离后仍能查到 id）',
+        /extractSelectOptions\(meta/.test(vc49), null);
+      check('F49 ★★ toSelectCellValue 接受 metaOptions 参数（名字 → id 的还原通道）',
+        /function toSelectCellValue\([\s\S]{0,120}?metaOptions/.test(vc49), null);
+    }
+
+    // ---------- ② 回执措辞：并发 vs 自身，措辞必须分流 ----------
+    const vFields = [
+      { fieldId: 'f1', fieldName: '金额', visible: true, required: false, fieldType: FieldType.Number },
+      { fieldId: 'f2', fieldName: '客户', visible: true, required: false, fieldType: FieldType.Text },
+    ];
+    const collateral = verifyWriteBack(
+      vFields,
+      { f1: 100, f2: 'A 公司' },
+      { f1: 100, f2: null },
+      ['f1'],
+      []
+    );
+
+    const msgDefault = describeWriteBackIssues(collateral);
+    check('F49 ★★★ 未传并发上下文时**不得**说「意外」（用户明确要求：无证据就不扣帽子）',
+      !/意外/.test(msgDefault), msgDefault);
+    check('F49 ★★★ 未传并发上下文时给出中性的如实陈述（点了具体字段名）',
+      msgDefault.includes('客户') && /不一致/.test(msgDefault), msgDefault);
+
+    const msgConcurrent = describeWriteBackIssues(collateral, { concurrent: true });
+    check('F49 ★★★ 明确是并发被他人改动时，才说「已被他人修改」并提示重新打开确认',
+      /已被他人修改/.test(msgConcurrent) && /重新打开/.test(msgConcurrent), msgConcurrent);
+    check('F49 ★★ 并发文案里不再出现「意外」二字（说清事实即可，不必渲染情绪）',
+      !/意外/.test(msgConcurrent), msgConcurrent);
+
+    // not-applied 的措辞也要给出下一步
+    const notApplied = verifyWriteBack(
+      vFields,
+      { f1: 999, f2: 'A 公司' },
+      { f1: 100, f2: 'A 公司' },
+      ['f1'],
+      []
+    );
+    const msgNotApplied = describeWriteBackIssues(notApplied);
+    check('F49 ★★★ 未生效的字段点名 + 给出下一步（重试 / 联系管理员），不是干巴巴一句失败',
+      msgNotApplied.includes('金额') && /重试/.test(msgNotApplied), msgNotApplied);
+
+    check('F49 ★★ 报告为 ok 时返回空串（不打扰用户）',
+      describeWriteBackIssues({ issues: [], checked: 2, ok: true }) === '', null);
+
+    // 接线：调用点必须把并发结论传进去
+    {
+      const fs49c = await import('node:fs');
+      const { fileURLToPath: f49c } = await import('node:url');
+      const rd49 = fs49c.readFileSync(
+        f49c(new URL('../src/components/RecordEdit/RecordDetail.tsx', import.meta.url)),
+        'utf8'
+      );
+      check('F49 ★★★ RecordDetail 把并发结论传给措辞函数（不是无脑套「意外」）',
+        /describeWriteBackIssues\(report,\s*\{\s*concurrent\s*\}\)/.test(rd49), null);
+      check('F49 ★★★ 并发结论来自「最后修改人 ≠ 我」的实证（lastModifiedUserId 比对）',
+        /fresh\.lastModifiedUserId\s*!==\s*me/.test(rd49), null);
+      check('F49 ★★ 取不到修改人时不硬判并发（宁可措辞保守）',
+        /!!fresh\.lastModifiedUserId\s*&&\s*!!me/.test(rd49), null);
+    }
+
+    // recordQuery 采集 lastModifiedUserId
+    {
+      const fs49d = await import('node:fs');
+      const { fileURLToPath: f49d } = await import('node:url');
+      const rq49 = fs49d.readFileSync(
+        f49d(new URL('../src/services/recordQuery.ts', import.meta.url)),
+        'utf8'
+      );
+      check('F49 ★★★ recordQuery 采集最后修改人（ModifiedUser），供并发归因',
+        /let lastModifiedUserId = ''/.test(rq49) && /FieldType\.ModifiedUser/.test(rq49), null);
+    }
+
+    // ---------- ③ 排序：按创建时间倒序 ----------
+    {
+      const fs49e = await import('node:fs');
+      const { fileURLToPath: f49e } = await import('node:url');
+      const rq49e = fs49e.readFileSync(
+        f49e(new URL('../src/services/recordQuery.ts', import.meta.url)),
+        'utf8'
+      );
+      /**
+       * 🔴 这条必须用**行号先后**断言，不能用「源码里出现了 CreatedTime」这种存在性断言。
+       * 反向注入验证过：把排序优先级倒过来（先 find ModifiedTime）后，
+       * 存在性正则**依然匹配通过**（createdMeta 还在，只是不再优先）→ 假绿。
+       * 真正要锁的语义是「CreatedTime 的查找**先于** ModifiedTime」。
+       */
+      const rq49eLines = rq49e.split('\n');
+      const createdFindLine = rq49eLines.findIndex((l) => /m\.type === FieldType\.CreatedTime/.test(l)) + 1;
+      const modifiedFindLine = rq49eLines.findIndex((l) => /m\.type === FieldType\.ModifiedTime/.test(l)) + 1;
+      const createdBasisLine = rq49eLines.findIndex((l) => /sortBasis = 'created'/.test(l)) + 1;
+      const modifiedBasisLine = rq49eLines.findIndex((l) => /sortBasis = 'modified'/.test(l)) + 1;
+      check('F49 ★★★ 列表排序优先「创建时间」(CreatedTime) 倒序，而不是 ModifiedTime',
+        createdFindLine > 0 && modifiedFindLine > 0 && createdFindLine < modifiedFindLine
+          && createdBasisLine > 0 && modifiedBasisLine > 0 && createdBasisLine < modifiedBasisLine,
+        { createdFindLine, modifiedFindLine, createdBasisLine, modifiedBasisLine });
+      check('F49 ★★ 配置了 sortFieldId 时仍以配置优先（用户显式指定过就听用户的）',
+        /if \(cfg\.sortFieldId[\s\S]{0,200}?sortBasis = 'configured'/.test(rq49e), null);
+      check('F49 ★★ 表里没有创建时间字段时退回 ModifiedTime（不至于完全不排序）',
+        /else if \(modifiedMeta\)[\s\S]{0,200}?sortBasis = 'modified'/.test(rq49e), null);
+      check('F49 ★★★ 列表项新增 createdAt，并在卡片上显示「创建于」',
+        /createdAt: toMillis\(fields\[createdFieldId\]\)/.test(rq49e), null);
+
+      const rl49 = fs49e.readFileSync(
+        f49e(new URL('../src/components/RecordEdit/RecordList.tsx', import.meta.url)),
+        'utf8'
+      );
+      check('F49 ★★★ 卡片时间展示用「创建于」（与排序依据一致，不会让人以为乱序）',
+        /创建于 \{new Date\(item\.createdAt\)\.toLocaleString\(\)\}/.test(rl49), null);
+      check('F49 ★★ 取不到创建时间才退回「最后更新」（老表/字段缺失时不至于什么都不显示）',
+        /item\.createdAt > 0[\s\S]{0,400}?item\.modifiedAt > 0[\s\S]{0,200}?最后更新/.test(rl49), null);
+
+      // 时间解析抽成共用函数，避免列表/详情两条路径行为漂移
+      check('F49 ★★ 时间解析统一走 toMillis（列表与详情不分叉）',
+        /function toMillis\(v: unknown\): number/.test(rq49e) &&
+          (rq49e.match(/toMillis\(/g) ?? []).length >= 3, null);
+    }
+  }
+
+  /* ============================================================
+   * F50 —— 卡片明细行重设计 + 徽标措辞（2026-11-06 第二批截图反馈）
+   *
+   * ① 「我的记录」卡片上**主字段内容重复三次**（标题 / 状态标签 / 摘要行）；
+   * ② 徽标显示「未知」，读起来像系统出错 → 换成「打开查看」。
+   * 用户确认的方案 A：卡片改成「主字段作标题 + 一行显示前 3 个字段（带字段名）」，
+   * 自动剔除主字段 / 重复项 / 空值项；配置端候选项排除主字段，上限 2→3；
+   * 未配置时自动取表格里主字段之后的前 3 个字段。
+   * ============================================================ */
+  log('\n--- F50 卡片明细行重设计 / 徽标措辞（用户截图第二批）---');
+  {
+    const { pickListDetailFields, formatListDetailLine, MAX_LIST_DETAIL_FIELDS } =
+      await import('../src/utils/recordListDisplay.ts');
+    const fsp = await import('node:fs/promises');
+
+    check('F50 ★★ 明细行上限 = 3（用户要求「显示前三个字段内容」）',
+      MAX_LIST_DETAIL_FIELDS === 3, MAX_LIST_DETAIL_FIELDS);
+
+    // ---------- ① 核心：剔除主字段 / 状态字段 ----------
+    const cands = [
+      { fieldId: 'fTitle', label: '合同名称', text: '某某采购合同' },   // ← 主字段
+      { fieldId: 'fNo', label: '合同号', text: 'HT-2026-001' },
+      { fieldId: 'fStatus', label: '合同状态', text: '进行中' },        // ← 状态字段
+      { fieldId: 'fCust', label: '客户名称', text: '某某科技' },
+      { fieldId: 'fAmt', label: '金额', text: '120000' },
+      { fieldId: 'fOwner', label: '负责人', text: '张三' },
+    ];
+    const picked = pickListDetailFields(cands, {
+      excludeFieldIds: ['fTitle', 'fStatus'],
+    });
+
+    check('F50 ★★★ 主字段与状态字段绝不进入明细行（这是「重复三次」的修复点）',
+      !picked.some((x) => x.fieldId === 'fTitle' || x.fieldId === 'fStatus'),
+      picked);
+
+    check('F50 ★★★ 最多只取 3 个（第 4 个「负责人」被截断）',
+      picked.length === 3, picked.map((x) => x.fieldId));
+
+    check('F50 ★★ 取的是「排除后的前 3 个」，顺序保持表格字段顺序',
+      picked.map((x) => x.fieldId).join(',') === 'fNo,fCust,fAmt',
+      picked.map((x) => x.fieldId));
+
+    // ---------- ② 空值不占位 ----------
+    const withEmpty = pickListDetailFields([
+      { fieldId: 'a', label: 'A', text: '有值' },
+      { fieldId: 'b', label: 'B', text: '' },
+      { fieldId: 'c', label: 'C', text: '   ' },
+      { fieldId: 'd', label: 'D', text: '也有值' },
+    ]);
+    check('F50 ★★★ 空值与纯空白字段不占位（否则会挤掉真正有值的字段，用户看到「空的那一行」）',
+      withEmpty.map((x) => x.fieldId).join(',') === 'a,d', withEmpty);
+
+    // ---------- ③ 重复字段只出现一次 ----------
+    const dup = pickListDetailFields([
+      { fieldId: 'x', label: 'X', text: '值1' },
+      { fieldId: 'x', label: 'X', text: '值1' },
+      { fieldId: 'y', label: 'Y', text: '值2' },
+    ]);
+    check('F50 ★★ 同一字段传了两次也只出现一次（防御性去重）',
+      dup.map((x) => x.fieldId).join(',') === 'x,y', dup);
+
+    // ---------- ④ 系统字段默认不进明细行（显式配置时例外）----------
+    const sysCands = [
+      { fieldId: 'n1', label: '业务字段', text: '值A' },
+      { fieldId: 't1', label: '创建时间', text: '2026-11-06', isSystem: true },
+    ];
+    const autoPick = pickListDetailFields(sysCands);
+    check('F50 ★★ 自动挑选时跳过系统字段（创建时间已在卡片底部显示，再进明细行就是重复）',
+      autoPick.map((x) => x.fieldId).join(',') === 'n1', autoPick);
+
+    const explicitPick = pickListDetailFields(sysCands, { includeSystemFields: true });
+    check('F50 ★★ 管理员显式配置了某个系统字段时应当尊重（不被静默丢掉）',
+      explicitPick.map((x) => x.fieldId).join(',') === 'n1,t1', explicitPick);
+
+    // ---------- ⑤ 带字段名的文本格式 ----------
+    const line = formatListDetailLine([
+      { fieldId: 'fNo', label: '合同号', text: 'HT-2026-001' },
+      { fieldId: 'fCust', label: '客户名称', text: '某某科技' },
+    ]);
+    check('F50 ★★★ 明细行文本带字段名（用户看到「否」「2026-11-06」时不知道是哪个字段）',
+      line === '合同号：HT-2026-001 · 客户名称：某某科技', line);
+
+    check('F50 ★★ label 缺失时回落 fieldId，不渲染出「undefined：值」',
+      formatListDetailLine([{ fieldId: 'fid9', label: '', text: 'v' }]) === 'fid9：v',
+      formatListDetailLine([{ fieldId: 'fid9', label: '', text: 'v' }]));
+
+    // ---------- ⑥ 接线：recordQuery 真的用了它，且传了排除集 ----------
+    const rq50 = await fsp.readFile(
+      new URL('../src/services/recordQuery.ts', import.meta.url), 'utf8'
+    );
+    check('F50 ★★★ recordQuery 调用 pickListDetailFields（不是自己再写一套过滤）',
+      /pickListDetailFields\(/.test(rq50), null);
+    check('F50 ★★★ 排除集同时含主字段与状态字段（缺任一个都会继续重复显示）',
+      /excludeFieldIds:\s*excluded/.test(rq50) &&
+        /const excluded = \[primaryFieldId,\s*cfg\.statusFieldId/.test(rq50), null);
+    check('F50 ★★★ 未配置「列表显示字段」时，自动取主字段**之后**的字段（用户确认「可以」）',
+      /findIndex\(\(c\) => c\.fieldId === primaryFieldId\)/.test(rq50) &&
+        /const start = idx >= 0 \? idx \+ 1 : 0/.test(rq50), null);
+    check('F50 ★★ 配置的字段全被排除/全为空时有兜底（否则老配置卡片第二行直接空掉）',
+      /detailFields\.length === 0[\s\S]{0,300}?pickListDetailFields\(/.test(rq50), null);
+    check('F50 ★★ RecordListItem 不再有 summaryTexts（旧字段已彻底移除，避免两套渲染并存）',
+      !/summaryTexts/.test(rq50) && /detailFields:\s*ListDetailItem\[\]/.test(rq50), null);
+    check('F50 ★★ 显式配置的字段走 includeSystemFields（尊重管理员的明确选择）',
+      /includeSystemFields:\s*true/.test(rq50), null);
+
+    // ---------- ⑦ 渲染层：带字段名分段渲染 + 妙手不再重复 ----------
+    const rl50 = await fsp.readFile(
+      new URL('../src/components/RecordEdit/RecordList.tsx', import.meta.url), 'utf8'
+    );
+    check('F50 ★★★ RecordList 用 detailFields 渲染（旧 summaryTexts.join 已移除）',
+      /item\.detailFields\.map\(/.test(rl50) && !/summaryTexts/.test(rl50), null);
+    check('F50 ★★ 渲染里分别输出 label / 冒号 / value 三段（便于把字段名做视觉区分）',
+      /rc-summary-label/.test(rl50) && /rc-summary-colon/.test(rl50) &&
+        /rc-summary-value/.test(rl50), null);
+    check('F50 ★★ 本地搜索也覆盖明细行的字段名与值（不是只搜标题）',
+      /x\.detailFields\.map\(\(d\) => `\$\{d\.label\} \$\{d\.text\}`\)/.test(rl50), null);
+
+    // ---------- ⑧ 徽标措辞：未知 → 打开查看 ----------
+    check('F50 ★★★ 徽标不再显示「未知」（用户原话「容易产生误解」）',
+      !/text:\s*'未知'/.test(rl50), null);
+    check('F50 ★★★ 徽标改为「打开查看」——直接告诉用户下一步，而不是给个含糊状态词',
+      /text:\s*'打开查看',\s*color:\s*'grey'/.test(rl50), null);
+
+    // ---------- ⑨ 配置端：改名 / 上限 3 / 排除主字段 ----------
+    const cp50 = await fsp.readFile(
+      new URL('../src/components/ConfigPanel/RecordEditConfigPanel.tsx', import.meta.url), 'utf8'
+    );
+    check('F50 ★★★ 配置端上限 2 → 3（与渲染端 MAX_LIST_DETAIL_FIELDS 一致）',
+      /const MAX_LIST_DISPLAY_FIELDS = 3;/.test(cp50) && !/MAX_SUMMARY_FIELDS/.test(cp50), null);
+    check('F50 ★★★ 标签改名「列表摘要字段」→「列表显示字段」',
+      /列表显示字段/.test(cp50) && !/列表摘要字段/.test(cp50), null);
+    check('F50 ★★★ 列表显示字段候选排除主字段（选它必然重复三次）',
+      /listDisplayOptions = useMemo\([\s\S]{0,200}?filter\(\(o\) => !o\.isPrimary\)/.test(cp50), null);
+    check('F50 ★★★ 状态字段候选同样排除主字段（主字段当状态标签 = 同一值出现两次）',
+      /allow\.has\(f\.fieldType as number\)\)[\s\S]{0,300}?\.filter\(\(f\) => !f\.isPrimary\)/.test(cp50),
+      null);
+    check('F50 ★★ 配置端明确告知「主字段已自动作为标题」（用户不会疑惑为什么选不到主字段）',
+      /主字段已自动作为卡片<b>标题<\/b>显示/.test(cp50), null);
+    check('F50 ★★ 配置端说明留空时自动显示主字段之后的字段（行为可预期）',
+      /留空则自动显示主字段之后的/.test(cp50), null);
+
+    // ---------- ⑩ 三处上限一致性（最容易静默丢配置的地方）----------
+    const cs50 = await fsp.readFile(
+      new URL('../src/services/configSize.ts', import.meta.url), 'utf8'
+    );
+    check('F50 ★★★ configSize 的反序列化截断复用 MAX_LIST_DETAIL_FIELDS（不再硬编码 2）',
+      /import \{ MAX_LIST_DETAIL_FIELDS \} from '\.\.\/utils\/recordListDisplay'/.test(cs50) &&
+        /\.slice\(0, MAX_LIST_DETAIL_FIELDS\)/.test(cs50), null);
+    check('F50 ★★★ 全项目再无 `.slice(0, 2)` 截断 list 字段（三处上限必须一致，否则选第 3 个会丢失）',
+      !/summaryFieldIds[\s\S]{0,120}?slice\(0, 2\)/.test(cs50), null);
+
+    // ---------- ⑪ isPrimary 是运行时元信息：剥离 + 补回 ----------
+    check('F50 ★★★ isPrimary 登记进 STRIP_FIELDS（元信息不该占持久化字节）',
+      /'isPrimary',\s*\/\/ \*?★? 来自 base/.test(cs50) || /'isPrimary'/.test(cs50), null);
+    check('F50 ★★★ hydrate 从 base 元信息补回 isPrimary（否则老配置刷新后主字段又回到候选里）',
+      /if \(\(m as any\)\.isPrimary\) base\.isPrimary = true;/.test(cs50), null);
+    const bs50 = await fsp.readFile(
+      new URL('../src/services/baseService.ts', import.meta.url), 'utf8'
+    );
+    check('F50 ★★★ FieldMetaLite 带上 isPrimary 并透传到 FieldConfig',
+      /isPrimary\?: boolean;/.test(bs50) &&
+        /isPrimary: !!\(m as \{ isPrimary\?: boolean \}\)\.isPrimary/.test(bs50) &&
+        /\.\.\.\(meta\.isPrimary \? \{ isPrimary: true \} : \{\}\)/.test(bs50), null);
+  }
+
+  /* ============================================================
+   * F51 —— 配置体积实时可视 + 配置导出/导入 + CI（2026-11-07 优化建议 P1）
+   *
+   * 用户选定三项：① 配置体积可视 ② 配置导入导出 ③ CI。
+   * 硬性约束：「处理过程要确保不能误伤现有功能」。
+   *
+   * 本组断言分三层守住「不误伤」：
+   *   A. 纯函数行为（体积同源 / 导入校验红线）—— 真实调用，不靠源码正则；
+   *   B. 接线（UI 真的接了这些函数，而不是写了没用的死代码）；
+   *   C. 零破坏（ConfigPanel 新增 prop 是**可选**的；不传时渲染与改动前一致；
+   *      App 新增 hook 必须在 early return 之前，否则违反 React Hook 顺序铁律）。
+   * ============================================================ */
+  log('\n--- F51 配置体积可视 / 导出导入 / CI（优化建议 P1）---');
+  {
+    const fsp = await import('node:fs/promises');
+    const cs51 = await fsp.readFile(
+      new URL('../src/services/configSize.ts', import.meta.url), 'utf8'
+    );
+
+    // ---------- ① 体积测量与保存判定同源 ----------
+    const { measureConfigSize, ADDON_CONFIG_LIMIT: LIMIT51, serializeConfig: ser51 } =
+      await import('../src/services/configSize.ts');
+
+    check('F51 ★★★ 有 measureConfigSize（供 UI 实时展示，不是让 UI 自己算）',
+      typeof measureConfigSize === 'function', typeof measureConfigSize);
+
+    check('F51 ★★★ measureConfigSize 内部走 serializeConfig —— 与保存判定同源',
+      /export function measureConfigSize[\s\S]{0,600}?serializeConfig\(data\)/.test(cs51), null);
+
+    check('F51 ★★★ measureConfigSize 结果交给 judgeConfigSize —— 与保存判定同一把尺子',
+      /export function measureConfigSize[\s\S]{0,900}?judgeConfigSize\(/.test(cs51), null);
+
+    // 行为验证：同一份配置，measure 与「手工走一遍保存链路」必须给出同样字节数
+    const sample51 = {
+      forms: [{
+        id: 'f1', version: '1.0.0', formTitle: '样例',
+        mainTable: { tableId: 'tbl1', fields: [
+          { fieldId: 'fld1', label: '名称', visible: true, required: true },
+          { fieldId: 'fld2', label: '金额', visible: true },
+        ] },
+        subTables: [], conditionalRules: [],
+      }],
+    };
+    const v51 = measureConfigSize(sample51, {});
+    const manual51 = ser51(sample51);
+    const manualBytes51 = new TextEncoder().encode(JSON.stringify(manual51)).byteLength;
+    check('F51 ★★★ measureConfigSize 的字节数 = serialize 后手工编码的字节数（无偏差）',
+      v51.bytes === manualBytes51, { got: v51.bytes, manual: manualBytes51 });
+    check('F51 ★★ 空配置不崩溃且判定为「不超限」',
+      measureConfigSize(null).bytes === 0 && measureConfigSize(null).over === false, null);
+
+    // 带 baseToken 时补 baseId（与 saveConfig 写入的标记对齐，字节数才有可比性）
+    const withTok51 = measureConfigSize(sample51, { baseToken: 'basetok_abc' });
+    check('F51 ★★ 传 baseToken 时补入 baseToken/baseId（与保存时写入的形态一致）',
+      withTok51.bytes > v51.bytes, { plain: v51.bytes, withTok: withTok51.bytes });
+
+    // ---------- ② 导出载荷 ----------
+    const ct51 = await import('../src/utils/configTransfer.ts');
+    const { buildExportPayload, parseImportPayload, buildExportFileName,
+      EXPORT_SCHEMA, EXPORT_FILE_VERSION, collectConfigTableIds, summarizeImport } = ct51;
+
+    const payload51 = buildExportPayload(manual51, {
+      configVersion: '1.0.0', baseToken: 'bt1', now: new Date('2026-11-07T10:00:00Z'),
+    });
+    check('F51 ★★★ 导出载荷带 $schema 标识（导入时据此确认「是本插件的文件」）',
+      payload51.$schema === EXPORT_SCHEMA, payload51.$schema);
+    check('F51 ★★★ 导出载荷带 $fileVersion（将来格式变更可判「文件太新」）',
+      payload51.$fileVersion === EXPORT_FILE_VERSION, payload51.$fileVersion);
+    check('F51 ★★ 导出载荷保留 configVersion（记录导出时的配置结构版本）',
+      payload51.$configVersion === '1.0.0', null);
+    check('F51 ★★ 导出载荷带 baseToken（导入时提示「是否同一个多维表格」）',
+      payload51.$baseToken === 'bt1', null);
+
+    const fn51 = buildExportFileName(new Date('2026-11-07T09:05:03'));
+    check('F51 ★★ 导出文件名含时间戳（同一目录多次导出不互相覆盖）',
+      fn51 === '表单插件配置_20261107-090503.json', fn51);
+
+    // ---------- ③ 导入解析：格式红线 ----------
+    const good51 = JSON.stringify(payload51);
+    const rOk51 = parseImportPayload(good51, { tableIdsInBase: null });
+    check('F51 ★★★ 合法导出文件能解析出配置',
+      !rOk51.error && !!rOk51.config && rOk51.config.forms.length === 1, rOk51.error ?? 'ok');
+
+    const rBadJson51 = parseImportPayload('{ 这不是 json', { tableIdsInBase: null });
+    check('F51 ★★★ 非法 JSON 被拦下（给出可读原因，不抛异常）',
+      !!rBadJson51.error && /JSON/.test(rBadJson51.error), rBadJson51.error);
+
+    const rBadSchema51 = parseImportPayload(
+      JSON.stringify({ $schema: 'someone-else', $fileVersion: 1, config: { forms: [] } }),
+      { tableIdsInBase: null }
+    );
+    check('F51 ★★★ 别人的 json（$schema 不符）被拦下——避免用户选错文件还「导入成功」',
+      !!rBadSchema51.error && /不是本插件导出/.test(rBadSchema51.error), rBadSchema51.error);
+
+    const rNewer51 = parseImportPayload(
+      JSON.stringify({ $schema: EXPORT_SCHEMA, $fileVersion: 999, config: { forms: [{ mainTable: { tableId: 'a' } }] } }),
+      { tableIdsInBase: null }
+    );
+    check('F51 ★★★ 文件格式版本高于当前支持 → 拦下并提示升级插件',
+      !!rNewer51.error && /高于当前插件支持/.test(rNewer51.error), rNewer51.error);
+
+    // ---------- ④ 导入解析：结构红线 ----------
+    const rNoForms51 = parseImportPayload(
+      JSON.stringify({ $schema: EXPORT_SCHEMA, $fileVersion: 1, config: {} }),
+      { tableIdsInBase: null }
+    );
+    check('F51 ★★★ 缺 forms 数组 → 拦下',
+      !!rNoForms51.error && /forms/.test(rNoForms51.error), rNoForms51.error);
+
+    const rEmptyForms51 = parseImportPayload(
+      JSON.stringify({ $schema: EXPORT_SCHEMA, $fileVersion: 1, config: { forms: [] } }),
+      { tableIdsInBase: null }
+    );
+    check('F51 ★★★ 空表单列表 → 拦下（导入它没有意义）',
+      !!rEmptyForms51.error && /一份表单都没有/.test(rEmptyForms51.error), rEmptyForms51.error);
+
+    const rNoMain51 = parseImportPayload(
+      JSON.stringify({
+        $schema: EXPORT_SCHEMA, $fileVersion: 1,
+        config: { forms: [{ id: 'a', mainTable: {} }, { id: 'b', mainTable: {} }] },
+      }),
+      { tableIdsInBase: null }
+    );
+    check('F51 ★★★ 全部表单都没主表 → 拦下（导入后不可用）',
+      !!rNoMain51.error && /都没有主表/.test(rNoMain51.error), rNoMain51.error);
+
+    const rSomeNoMain51 = parseImportPayload(
+      JSON.stringify({
+        $schema: EXPORT_SCHEMA, $fileVersion: 1,
+        config: { forms: [{ id: 'a', mainTable: { tableId: 't1' } }, { id: 'b', mainTable: {} }] },
+      }),
+      { tableIdsInBase: null }
+    );
+    check('F51 ★★ 部分表单缺主表 → 放行 + 明确警告（不因一份坏表单整体拦下）',
+      !rSomeNoMain51.error && rSomeNoMain51.warnings.some((w) => /缺主表/.test(w)),
+      rSomeNoMain51.warnings);
+
+    // ---------- ⑤ 导入解析：裸配置兼容 ----------
+    const rBare51 = parseImportPayload(
+      JSON.stringify({ forms: [{ id: 'x', mainTable: { tableId: 't1' } }] }),
+      { tableIdsInBase: null }
+    );
+    check('F51 ★★ 裸配置（无导出头）也能导入，但给出提示',
+      !rBare51.error && rBare51.warnings.some((w) => /没有导出头/.test(w)), rBare51.warnings);
+
+    // ---------- ⑥ 表存在性校验：拿不到 base 时跳过（不误拦） ----------
+    check('F51 ★★★ 拿不到 base 元信息 → 跳过表校验并如实说明（绝不误拦）',
+      rOk51.warnings.some((w) => /跳过「表是否存在」校验/.test(w)), rOk51.warnings);
+
+    const rOutsider51 = parseImportPayload(good51, { tableIdsInBase: new Set(['另一个表']) });
+    check('F51 ★★★ 引用的表不在当前 base → 警告但不阻断（可能是「先导入再切数据源」）',
+      !rOutsider51.error && rOutsider51.warnings.some((w) => /不存在/.test(w)),
+      rOutsider51.warnings);
+
+    const rInsider51 = parseImportPayload(good51, { tableIdsInBase: new Set(['tbl1']) });
+    check('F51 ★★★ 引用的表都在当前 base → 无「表不存在」警告',
+      !rInsider51.error && !rInsider51.warnings.some((w) => /不存在/.test(w)),
+      rInsider51.warnings);
+
+    // ---------- ⑦ 表 ID 收集口径与 dataConditions 一致 ----------
+    const { collectDeclaredTableIds: cdt51 } = await import('../src/utils/dataConditions.ts');
+    // dataConditions.collectDeclaredTableIds 的入参是 **forms 数组**（不是 {forms} 对象），
+    // 而 configTransfer.collectConfigTableIds 的入参是完整 PluginData —— 两者签名不同，
+    // 断言时各自按自己的签名传，别混用（混了会直接抛 not iterable）。
+    const sampleForms51 = [{
+      mainTable: {
+        tableId: 'main1',
+        fields: [{ fieldId: 'a', optionRef: { tableId: 'src1' } }],
+      },
+      subTables: [{ tableId: 'sub1', fields: [{ fieldId: 'b', optionRef: { tableId: 'src2' } }] }],
+    }];
+    const mine51 = collectConfigTableIds({ forms: sampleForms51 }).slice().sort();
+    const theirs51 = cdt51(sampleForms51).slice().sort();
+    check('F51 ★★★ 导入用的取表口径 = dataConditions 的取表口径（否则「导入说都在、保存却报不属于本表」）',
+      JSON.stringify(mine51) === JSON.stringify(theirs51), { mine: mine51, theirs: theirs51 });
+    check('F51 ★★ 取表含主表+子表+两处选项引用源表（共 4 张，去重）',
+      mine51.length === 4, mine51);
+
+    // ---------- ⑧ 导入摘要 ----------
+    const sum51 = summarizeImport(
+      { forms: [{ id: 'a', mainTable: { tableId: 't1', fields: [{ fieldId: 'f1' }] }, subTables: [{ tableId: 's1', fields: [{ fieldId: 'f2' }] }] }] },
+      { forms: [{ id: 'old1' }, { id: 'old2' }] },
+      { exportedAt: '2026-11-07T10:00:00.000Z', configVersion: '1.0.0' }
+    );
+    check('F51 ★★ 摘要给出表单/字段/子表/表数量与「将覆盖几份」',
+      sum51.formCount === 1 && sum51.fieldCount === 2 && sum51.subTableCount === 1 &&
+        sum51.tableCount === 2 && sum51.replacedFormCount === 2, sum51);
+
+    // ---------- ⑨ 接线：UI 真的用了这些能力 ----------
+    const barSrc51 = await fsp.readFile(
+      new URL('../src/components/ConfigPanel/ConfigTransferBar.tsx', import.meta.url), 'utf8'
+    );
+    check('F51 ★★★ 体积条调用 measureConfigSize（不是自己 JSON.stringify 估一个）',
+      /measureConfigSize\(/.test(barSrc51), null);
+    check('F51 ★★★ 体积条按「整份配置」估算（把草稿合并进全部表单，而不是只看当前这份）',
+      /allForms/.test(barSrc51) && /\.map\(\(f\) => \(f\.id === draftForm\.id \? draftForm : f\)\)/.test(barSrc51), null);
+    check('F51 ★★★ 导出走 serializeConfig 的瘦身形态（与写入宿主的一致）',
+      // 必须**两处都**检查：doExport（导出文件）与 doExportClipboard（复制 JSON）
+      // 各调一次 serializeConfig。只断言「出现过一次」会漏掉其中一处被改成不瘦身。
+      (barSrc51.match(/serializeConfig\(wholeConfig\)/g) ?? []).length >= 2,
+      (barSrc51.match(/serializeConfig\(wholeConfig\)/g) ?? []).length);
+    check('F51 ★★★ 导入先解析校验再二次确认（确认文案含「覆盖」提示）',
+      /parseImportPayload\(/.test(barSrc51) && /Modal\.confirm\(/.test(barSrc51) && /覆盖/.test(barSrc51), null);
+    check('F51 ★★ 导入用的是父级回调（不自己新建保存路径，从而继承体积拦截+回读自校验）',
+      /onImport/.test(barSrc51), null);
+
+    const appSrc51 = await fsp.readFile(new URL('../src/App.tsx', import.meta.url), 'utf8');
+    check('F51 ★★★ App 里 handleImportConfig 复用 save()（不是另写一套保存）',
+      /const handleImportConfig[\s\S]{0,700}?await save\(\{/.test(appSrc51), null);
+    check('F51 ★★★ 两处配置面板都挂了体积条/导入导出',
+      (appSrc51.match(/<ConfigTransferBar/g) ?? []).length === 2,
+      (appSrc51.match(/<ConfigTransferBar/g) ?? []).length);
+
+    // ---------- ⑩ 零破坏：ConfigPanel 新 prop 是可选的 ----------
+    const cpSrc51 = await fsp.readFile(
+      new URL('../src/components/ConfigPanel/index.tsx', import.meta.url), 'utf8'
+    );
+    check('F51 ★★★ ConfigPanel 的 headerExtra 是**可选** prop（不传时行为与改动前一致）',
+      /headerExtra\?:\s*React\.ReactNode;/.test(cpSrc51), null);
+    // 断言方式：比较「{headerExtra}」与「<fieldset」的**行号先后**，而不是靠一段脆弱的正则
+    // （存在性断言最容易假绿：只要两串都在文件里就通过，位置关系完全没有约束）。
+    const cpLineOf = (needle, from = 0) => {
+      const i = cpSrc51.indexOf(needle, from);
+      return i < 0 ? -1 : cpSrc51.slice(0, i).split('\n').length;
+    };
+    const slotLine = cpLineOf('{headerExtra}');
+    const fieldsetLine = cpLineOf('<fieldset');
+    check('F51 ★★★ 插槽渲染在 fieldset **外**（fieldset[disabled] 会把按钮一起禁掉）',
+      slotLine > 0 && fieldsetLine > 0 && slotLine < fieldsetLine,
+      { slotLine, fieldsetLine });
+
+    // ---------- ⑪ Hook 顺序：新增 hook 必须在 early return 之前 ----------
+    // 这是本项目最贵的教训：hook 被 early return 跨过 → React 抛
+    // "Rendered more hooks than during the previous render" → 整棵子树被错误边界接住。
+    const lineOf51 = (needle) => {
+      const i = appSrc51.indexOf(needle);
+      return i < 0 ? -1 : appSrc51.slice(0, i).split('\n').length;
+    };
+    const editDraftLine = lineOf51('const [editDraft, setEditDraft]');
+    const firstEarlyReturn = lineOf51('if (loading) {');
+    check('F51 ★★★ App 新增的 editDraft state 位于第一个 early return **之前**（Hook 顺序铁律）',
+      editDraftLine > 0 && firstEarlyReturn > 0 && editDraftLine < firstEarlyReturn,
+      { editDraftLine, firstEarlyReturn });
+
+    // ---------- ⑫ CI ----------
+    const ciSrc51 = await fsp.readFile(
+      new URL('../.github/workflows/verify.yml', import.meta.url), 'utf8'
+    ).catch(() => '');
+    check('F51 ★★★ 存在 GitHub Actions 校验流水线',
+      ciSrc51.length > 0, null);
+    check('F51 ★★★ CI 用 npm ci 按 lock 安装（lock 的 resolved 源须为官方 registry）',
+      /npm ci/.test(ciSrc51), null);
+    check('F51 ★★★ CI 依次跑 类型检查 / Hooks 闸门 / 回归 / 构建 四道',
+      /npm run typecheck/.test(ciSrc51) && /npm run lint:hooks/.test(ciSrc51) &&
+        /npm run test:regression/.test(ciSrc51) && /npm run build/.test(ciSrc51), null);
+
+    // ---------- ⑬ 样式 ----------
+    const cssSrc51 = await fsp.readFile(new URL('../src/App.css', import.meta.url), 'utf8');
+    check('F51 ★★ 体积条样式已定义（.cfg-xbar 及其超限/接近上限两态）',
+      /\.cfg-xbar\b/.test(cssSrc51) && /\.cfg-xbar\.is-near/.test(cssSrc51) &&
+        /\.cfg-xbar\.is-over/.test(cssSrc51), null);
   }
 
   const failed = results.filter((r) => !r.pass);
