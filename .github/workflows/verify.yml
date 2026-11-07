@@ -24,12 +24,14 @@ jobs:
 
     steps:
       - name: 检出代码
-        uses: actions/checkout@v4
+        # v5 起改为 Node 24 运行时（v4 会被 GitHub 强制降级运行并持续告警）
+        uses: actions/checkout@v5
 
       - name: 安装 Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
           # 与本地开发一致的 Node 大版本（package.json engines: node >= 18）
+          # 注意：这里只决定「跑测试用的 Node」，与 action 自身的运行时无关
           node-version: '20'
           # ★ 必须用官方 registry 的 lock 来缓存：
           #   package-lock.json 的 resolved 源必须全为 registry.npmjs.org，
