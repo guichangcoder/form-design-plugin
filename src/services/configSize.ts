@@ -20,6 +20,12 @@ import {
   getTableMetaList,
 } from './baseService';
 /**
+ * `getTableStrict` 用于「表名映射缺失时按 tableId 兜底取表名」。
+ * 与 baseService 内部用的是同一个严格绑定入口，不会退化成宿主默认 base，
+ * 因此不会把别的多维表格的同名表混进来。
+ */
+import { getTableStrict } from './appContext';
+/**
  * 🔴 列表显示字段的上限**只有这一份定义源**在 recordListDisplay.ts，
  *    这里 import 而不是写 3 —— 反序列化截断值若与渲染/配置端不一致，
  *    就会出现「配置端能选 3 个、刷新后只剩 2 个」的静默丢失。
@@ -55,6 +61,25 @@ const KEEP_FIELDS: ReadonlyArray<keyof FieldConfig> = [
 ] as const;
 
 /**
+ * 「缺省即真 / 缺省即假」的布尔字段：只在**偏离缺省**时才落盘（三态瘦身，2026-11-09 新增）。
+ *
+ * 🔴 为什么能省、为什么安全：
+ *   这三个键每字段约占 44 B（`"visible":true,` + `"required":false,` + `"readonly":false,`），
+ *   一个 30 字段的表单白占 ~1.3 KB，而它们写下的全是**代码自己的缺省值**。
+ *   还原侧 `untrimField` 早已写成「缺省即还原」：
+ *     · `visible: stub.visible !== false`  → 无键 ⇒ true
+ *     · `required: !!stub.required`        → 无键 ⇒ false
+ *     · `readonly: !!stub.readonly`        → 无键 ⇒ false
+ *   因此剥离后读回的取值与剥离前**完全一致**，是零功能损失的无损瘦身。
+ *
+ * ⚠️ 往这两个名单里加字段前，必须确认还原侧的缺省方向与之匹配
+ *    （写成 `!== 缺省值` 或 `!!`）。否则会出现「关掉开关 → 保存成功 → 刷新又打开」，
+ *    本项目在 `allowAddRows` 上正是踩过「false 存不进也读不回」的坑。
+ */
+const DEFAULT_TRUE_FIELDS: ReadonlyArray<keyof FieldConfig> = ['visible'] as const;
+const DEFAULT_FALSE_FIELDS: ReadonlyArray<keyof FieldConfig> = ['required', 'readonly'] as const;
+
+/**
  * 把单个 FieldConfig 瘦身为「瘦字段」（只保留用户决策 + fieldId）。
  * 这是真正的字节数大头：一个 select 字段的 options 数组（30 项 × {id,name,color}）≈ 1.5KB。
  */
@@ -63,7 +88,20 @@ function trimField(f: FieldConfig): Record<string, unknown> {
   for (const k of KEEP_FIELDS) {
     if (k === 'fieldId') continue;
     const v = (f as any)[k];
-    if (v !== undefined) out[k] = v; // 跳过 undefined，序列化更短
+    if (v === undefined) continue; // 跳过 undefined，序列化更短
+    /**
+     * ★ label 与字段名重复时不落盘（约省 22 B/字段）。
+     *   配置端 `metaToFieldConfig` 默认 `label: meta.name`，即**用户没改过显示名**时
+     *   两者恒等 —— 存下来纯属冗余。还原侧 `hydrateField` 已有
+     *   `if (!base.label) base.label = m.name`，会用手填/字段名补回。
+     *   🔴 只有「用户**改过**显示名」时 label ≠ fieldName，那时必须原样保留，
+     *      否则配置者自定义的标签会静默丢失（本项目反复踩过同类坑）。
+     */
+    if (k === 'label' && v === f.fieldName) continue;
+    // ★ 三态瘦身：等于缺省值就不落盘（还原侧补回，见 DEFAULT_*_FIELDS 注释）
+    if (DEFAULT_TRUE_FIELDS.includes(k) && v === true) continue;
+    if (DEFAULT_FALSE_FIELDS.includes(k) && v === false) continue;
+    out[k] = v;
   }
   return out;
 }
@@ -160,8 +198,32 @@ export function serializeConfig(data: PluginData): any {
       themeColor: form.themeColor,
       mainTable: {
         tableId: form.mainTable?.tableId,
-        // 区块名称是用户手填的展示文案，无法从 base 重取，必须保留。
-        sectionName: form.mainTable?.sectionName,
+        /**
+         * 🔴🔴 区块名称：**有值就一律落盘，不再做「等于表名就省掉」的剥离**（2026-11-10 修正）。
+         *
+         * 上一版为省约 25 B/区块写成了「≠ tableName 才存」，理由是
+         * 「hydrate 拿不到时会回退到 base 里读到的表名 —— 显示结果一致」。
+         * **这个理由是错的**，实测证据（复现脚本，`.tmp_probe_section2.mjs`）：
+         *
+         *   配置面板选择表后会自动把 sectionName 填成表名（`SubTableConfig` 的 onChange
+         *   `newSection = !sub.sectionName || sub.sectionName === sub.tableName ? newName : ...`）。
+         *   于是「用户没改区块名」这种最常见形态恰好是 sectionName === tableName
+         *   → 被剥离 → 落盘 `undefined` → 读回只能靠 `tableNames.get(tableId)` 补。
+         *   而 `safeGetTableNameMap()` 的 catch 分支返回 **空 Map**，一旦
+         *   `base.getTableMetaList()` 抛错（RPC 不支持 / 未授权 / 沙箱不可用），
+         *   表名全成 `''` → 渲染式 `sectionName || tableName || '子表N'`
+         *   一路落到兜底 → 界面显示「子表1」「子表2」，用户自定义的区块名看起来"丢了"。
+         *   实测输出：`B. getTableMetaList 抛错 → 界面显示：主表="主表信息" 子表="子表1"`。
+         *
+         * 🔴 判定原则：**只有「去掉之后一定能按同一语义补回」的内容才允许剥离**。
+         *   `tableName` 能从 base 重取（所以它被剥离是安全的）；
+         *   但 `sectionName` 是**用户决策**，它的"补回"依赖一次可能失败的网络调用 ——
+         *   这不是等价变换，是拿可靠性换 25 字节。10240 的预算不该省在这里。
+         *
+         * 顺带修掉一个更隐蔽的问题：表被改名后，旧的「sectionName === 旧表名」记录
+         * 仍会被判为"没改过"而被剥离，加载时补成**新表名** → 用户保存的区块名被静默换成别的文字。
+         */
+        ...(form.mainTable?.sectionName ? { sectionName: form.mainTable.sectionName } : {}),
         // ★ 主表排布列数（1/2/3）：纯用户决策，无法从 base 重取，必须保留。
         //   漏登记 → 配置者保存成功、别人打开时静默退回单列（本项目踩过同类坑）。
         columns: form.mainTable?.columns,
@@ -174,8 +236,9 @@ export function serializeConfig(data: PluginData): any {
         //   子表不进 dataConditions，而是靠主表的关联字段（linkFieldId）连带授权。
         tableId: s.tableId,
         linkFieldId: s.linkFieldId,
-        // 区块名称同样保留（用户手填，无法重取）
-        sectionName: s.sectionName,
+        // 🔴 子表区块名同理：有值就存（理由见主表 sectionName 处的长注释，2026-11-10 修正）。
+        //   省这 25 B 会让「未自定义区块名」的最常见形态在读回时退化成「子表N」。
+        ...(s.sectionName ? { sectionName: s.sectionName } : {}),
         allowMultiple: s.allowMultiple,
         maxRows: s.maxRows,
         // ★ 展现形式（vertical / table）：纯用户决策，无法从 base 重取，必须保留。
@@ -183,17 +246,25 @@ export function serializeConfig(data: PluginData): any {
         layout: s.layout,
         fields: (s.fields ?? []).map(trimField),
       })),
-      // 条件规则同样保留真实 tableId，与 dataConditions 声明集对齐。
+      /**
+       * 条件规则：剥离可推导的 `tableId`（约省 40 B/条，2026-11-09）。
+       *
+       * 🔴 为什么可剥：`hydrateForm` 会按 `trigger.fieldId` / `actions[].fieldIds[0]`
+       *   用「字段 → 所属表」映射（base 内 fieldId 全局唯一）反推回真实 tableId：
+       *     `tableId: r.trigger?.tableId || fieldTableMap.get(fieldId) || ''`
+       *   这正是 `baseService.buildFieldTableMap` 注释里写明的「持久化层剥离了
+       *   子表/条件规则的 tableId，加载时通过字段 ID 反查」——本次是恢复既定设计。
+       *   ⚠️ 若 base 元信息读不到，该映射为空 → 规则 tableId 退化为 ''，
+       *      但此时整份配置本就会判为 `__dataIssue='stale'` 并拒绝渲染，属同一降级路径。
+       */
       conditionalRules: (form.conditionalRules ?? []).map((r) => ({
         ruleId: r.ruleId,
         trigger: {
-          tableId: r.trigger?.tableId,
           fieldId: r.trigger?.fieldId,
           operator: r.trigger?.operator,
           value: r.trigger?.value,
         },
         actions: (r.actions ?? []).map((a) => ({
-          tableId: a.tableId,
           type: a.type,
           fieldIds: a.fieldIds,
         })),
@@ -329,6 +400,217 @@ export function describeSizeOverflow(v: ConfigSizeVerdict, formCount: number): s
   );
 }
 
+/** 构成分析中的一类开销 */
+export interface SizeBreakdownItem {
+  /** 稳定标识（供回归断言与 UI key 使用） */
+  key: 'forms' | 'fields' | 'subTables' | 'rules' | 'recordEdit' | 'texts' | 'optionRefs';
+  label: string;
+  /** 该类内容的字节开销（用「配了 vs 没配」的差值实测，不是按字符数猜的） */
+  bytes: number;
+  /** 计数（如「旋转字段 80 个」） */
+  count: number;
+  /** 计数单位（个 / 份 / 条 / 处） */
+  unit: string;
+  /** 是否属于「手填文案」类（可直接精简，无需改结构） */
+  textLike?: boolean;
+}
+
+/** 构成分析结果 */
+export interface SizeBreakdown {
+  total: number;
+  limit: number;
+  percent: number;
+  items: SizeBreakdownItem[];
+}
+
+/**
+ * 分析「整份配置」的体积构成 —— 让用户在超限时知道**该动哪一处**。
+ *
+ * 🔴 为什么用**差值实测**而不是按字符数估算：
+ *   体积是 JSON 序列化后的字节，同一段文字在不同位置（键名、值、数组项）的
+ *   边际开销不同，按「字数 × 2 字节」猜会系统性低估。
+ *   这里对每一类内容做「带上它 vs 去掉它」的两次序列化，用差的绝对值作为该类开销，
+ *   与 `measureConfigSize` 走同一条 serializeConfig → estimateConfigBytes 链路。
+ *
+ * 说明：各类别之和不必等于 total —— 同一段字节可能被两类归因（例如字段的 label
+ *   既属于「字段」也属于「文案」）。因此这里给的是**归因参考**，用于横向比较
+ *   「哪一类最值得动」，而不是一份精确的字节账本。UI 文案需如实说明这一点。
+ *
+ * @param data 整份 PluginData（保存是全量覆盖，故必须按整份算）
+ * @param opts.baseToken 与保存写入的标记对齐（无则不影响分析相对值）
+ */
+export function analyzeConfigSize(
+  data: PluginData | null | undefined,
+  opts?: { baseToken?: string }
+): SizeBreakdown {
+  const verdict = measureConfigSize(data, opts);
+  const empty: SizeBreakdown = {
+    total: verdict.bytes,
+    limit: verdict.limit,
+    percent: verdict.percent,
+    items: [],
+  };
+  if (!data || !Array.isArray(data.forms) || data.forms.length === 0) return empty;
+
+  /** 序列化并计字节（可选剔除某类内容），统一走生产链路 */
+  const bytesOf = (mutator?: (d: PluginData) => PluginData): number => {
+    let target = data;
+    if (mutator) {
+      try {
+        target = mutator(JSON.parse(JSON.stringify(data)));
+      } catch {
+        return 0;
+      }
+    }
+    try {
+      const thin: any = serializeConfig(target);
+      if (opts?.baseToken && thin && typeof thin === 'object') {
+        thin.baseToken = opts.baseToken;
+        thin.baseId = opts.baseToken;
+      }
+      return estimateConfigBytes(thin);
+    } catch {
+      return 0;
+    }
+  };
+
+  const clone = (d: PluginData): PluginData => JSON.parse(JSON.stringify(d));
+  const countFields = data.forms.reduce(
+    (a, f) =>
+      a +
+      (f.mainTable?.fields?.length ?? 0) +
+      (f.subTables ?? []).reduce((b, s) => b + (s.fields?.length ?? 0), 0),
+    0
+  );
+  const countSubs = data.forms.reduce((a, f) => a + (f.subTables?.length ?? 0), 0);
+  const countRules = data.forms.reduce((a, f) => a + (f.conditionalRules?.length ?? 0), 0);
+  const countRecordEdit = data.forms.filter((f) => f.recordEdit?.enabled).length;
+
+  /** 手填文案：字段 label/placeholder + 区块名称 + 表单说明 + 表单标题 */
+  const stripTexts = (d: PluginData): PluginData => {
+    for (const f of d.forms) {
+      f.formDescription = undefined;
+      if (f.mainTable) f.mainTable.sectionName = undefined;
+      for (const fd of f.mainTable?.fields ?? []) {
+        fd.label = undefined;
+        fd.placeholder = undefined;
+      }
+      for (const s of f.subTables ?? []) {
+        s.sectionName = undefined;
+        for (const fd of s.fields ?? []) {
+          fd.label = undefined;
+          fd.placeholder = undefined;
+        }
+      }
+      if (f.recordEdit) f.recordEdit.readonlyHint = undefined;
+    }
+    return d;
+  };
+
+  /** 选项引用（optionRef / formRef）：从源表动态取选项的配置 */
+  const stripOptionRefs = (d: PluginData): PluginData => {
+    for (const f of d.forms) {
+      for (const fd of f.mainTable?.fields ?? []) {
+        fd.optionRef = undefined;
+        fd.formRef = undefined;
+      }
+      for (const s of f.subTables ?? []) {
+        for (const fd of s.fields ?? []) {
+          fd.optionRef = undefined;
+          fd.formRef = undefined;
+        }
+      }
+    }
+    return d;
+  };
+
+  const total = verdict.bytes;
+
+  /** 用「去掉该类 → 差值」算归因（去掉后变小多少） */
+  const costOf = (mutator: (d: PluginData) => PluginData): number => {
+    const without = bytesOf(mutator);
+    if (!without) return 0;
+    return Math.max(0, total - without);
+  };
+
+  /**
+   * ⚠️ 注解必须落在**数组字面量本身**上。若写成
+   *   `const items: T[] = [ {...} ].filter(...)`
+   * 注解作用的是 filter 的结果，字面量先被推断成 `key: string`（联合后不兼容 T）。
+   */
+  const allItems: SizeBreakdownItem[] = [
+    {
+      key: 'fields',
+      label: '字段配置',
+      bytes: costOf((d) => {
+        for (const f of d.forms) {
+          if (f.mainTable) f.mainTable.fields = [];
+          f.subTables = (f.subTables ?? []).map((s) => ({ ...s, fields: [] }));
+        }
+        return d;
+      }),
+      count: countFields,
+      unit: '个',
+    },
+    {
+      key: 'rules',
+      label: '条件规则',
+      bytes: costOf((d) => {
+        for (const f of d.forms) f.conditionalRules = [];
+        return d;
+      }),
+      count: countRules,
+      unit: '条',
+    },
+    {
+      key: 'texts',
+      label: '手填文案',
+      bytes: costOf(stripTexts),
+      count: countFields,
+      unit: '处',
+      textLike: true,
+    },
+    {
+      key: 'subTables',
+      label: '子表',
+      bytes: costOf(
+        (d) => {
+          for (const f of d.forms) f.subTables = [];
+          return d;
+        }
+      ),
+      count: countSubs,
+      unit: '个',
+    },
+    {
+      key: 'recordEdit',
+      label: '「我的记录」配置',
+      bytes: costOf(
+        (d) => {
+          for (const f of d.forms) f.recordEdit = undefined;
+          return d;
+        }
+      ),
+      count: countRecordEdit,
+      unit: '份',
+    },
+    {
+      key: 'optionRefs',
+      label: '选项引用',
+      bytes: costOf(stripOptionRefs),
+      count: 0,
+      unit: '处',
+    },
+  ];
+
+  const rawItems = allItems.filter((it) => it.bytes > 0 || it.count > 0);
+
+  // 按开销降序：让「最值得动的一类」排最前
+  rawItems.sort((a, b) => b.bytes - a.bytes);
+
+  return { total, limit: verdict.limit, percent: verdict.percent, items: rawItems };
+}
+
 /**
  * 加载后的 PluginData 增加 `__dataIssue` 标记位：
  *   - `__dataIssue: 'empty'` —— 加载的 customConfig 是空的 / 不含任何 forms
@@ -346,6 +628,51 @@ export async function hydrateConfig(thin: PluginData): Promise<PluginData & { __
   try {
     // 表名映射只读一次表列表；字段元信息按 tableId 缓存，避免多份表单重复拉取。
     const tableNames = await safeGetTableNameMap();
+    /**
+     * 🔴 表名映射的**兜底补齐**（2026-11-10）。
+     *
+     * `safeGetTableNameMap()` 在 `getTableMetaList()` 抛错时返回空 Map（静默容错）。
+     * 空映射会让所有 `tableName` 变成 `''`，而渲染式是
+     * `sectionName || tableName || '子表N'` —— 只要 sectionName 也缺失，
+     * 界面就退化成「子表1」「子表2」（用户实测就是这个现象）。
+     *
+     * 两道防线：
+     *   ① 序列化侧已改为「区块名有值就一律落盘」，正常情况下 sectionName 不会缺；
+     *   ② 这里再兜一层 —— 映射里查不到的表，用 `table.getName()` 逐个补。
+     *      两条通道都不通时 `tableName` 才会是空串，此时宁可显示空也不编造表名。
+     *
+     * 只对**配置里实际引用到的表**发起请求（主表 + 各子表），不遍历整个 base，
+     * 避免为了几个名字多打一轮全量请求。
+     */
+    const missingIds = new Set<string>();
+    for (const f of thin.forms) {
+      const ids = [f.mainTable?.tableId, ...(f.subTables ?? []).map((s) => s.tableId)];
+      for (const id of ids) {
+        if (id && !tableNames.get(id)) missingIds.add(id);
+      }
+    }
+    if (missingIds.size > 0) {
+      const resolved = await Promise.all(
+        [...missingIds].map(async (id) => {
+          try {
+            const table = await getTableStrict(id);
+            const name = await (table as any)?.getName?.();
+            return typeof name === 'string' && name ? ([id, name] as const) : null;
+          } catch {
+            return null;
+          }
+        })
+      );
+      let filled = 0;
+      for (const pair of resolved) {
+        if (!pair) continue;
+        tableNames.set(pair[0], pair[1]);
+        filled += 1;
+      }
+      console.log(
+        `[configSize] 表名映射缺失 ${missingIds.size} 张，getName 兜底补回 ${filled} 张`
+      );
+    }
     const fieldMetaCache = new Map<string, Promise<FieldMetaLite[]>>();
     const loadFieldMeta = (tableId: string): Promise<FieldMetaLite[]> => {
       let promise = fieldMetaCache.get(tableId);

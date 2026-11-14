@@ -29,3 +29,6 @@ tests/regression.bundle.mjs
 
 # 本地临时提交信息文件
 .gitmsg.tmp
+
+# 开发前的本地保险快照（回滚用，不入库）
+.backup_for_personref/

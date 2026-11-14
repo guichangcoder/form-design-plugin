@@ -1,9 +1,10 @@
 import React, { useMemo, useRef, useState } from 'react';
 import { Button, Modal, Typography, Progress } from '@douyinfe/semi-ui';
-import { IconDownload, IconUpload } from '@douyinfe/semi-icons';
+import { IconDownload, IconUpload, IconCaretdown, IconCaretup } from '@douyinfe/semi-icons';
 import { CONFIG_VERSION, FormPluginConfig, PluginData } from '../../types';
 import {
   measureConfigSize,
+  analyzeConfigSize,
   serializeConfig,
   ADDON_CONFIG_LIMIT,
 } from '../../services/configSize';
@@ -67,6 +68,8 @@ export function ConfigTransferBar({
 }: Props) {
   const fileRef = useRef<HTMLInputElement | null>(null);
   const [importing, setImporting] = useState(false);
+  /** 构成分析面板是否展开（默认收起，避免占用配置区纵向空间） */
+  const [showBreakdown, setShowBreakdown] = useState(false);
 
   /**
    * 用于估算与导出的「整份配置」：
@@ -90,6 +93,16 @@ export function ConfigTransferBar({
   const verdict = useMemo(
     () => measureConfigSize(wholeConfig, { baseToken }),
     [wholeConfig, baseToken]
+  );
+
+  /**
+   * 体积构成分析：超限时告诉用户「该动哪一类」，而不是只报一个总数。
+   * 只在面板展开时才计算（对大数据集有多次序列化开销，收起时零成本）。
+   * 与 measureConfigSize 同源（都走 serializeConfig → estimateConfigBytes）。
+   */
+  const breakdown = useMemo(
+    () => (showBreakdown ? analyzeConfigSize(wholeConfig, { baseToken }) : null),
+    [showBreakdown, wholeConfig, baseToken]
   );
 
   /** 导出：下载一份与写入宿主形态一致的瘦身配置 */
@@ -263,6 +276,48 @@ export function ConfigTransferBar({
           这是<b>整份配置</b>（共 {wholeConfig.forms.length} 份表单）写入飞书后的实际占用。
         </div>
       )}
+      <div className="cfg-xbar-breakdown-toggle">
+        <Button
+          size="small"
+          theme="borderless"
+          icon={showBreakdown ? <IconCaretup /> : <IconCaretdown />}
+          onClick={() => setShowBreakdown((v) => !v)}
+        >
+          {showBreakdown ? '收起构成分析' : '构成分析'}
+        </Button>
+      </div>
+      {showBreakdown && breakdown ? (
+        <div className="cfg-xbar-breakdown">
+          {breakdown.items.length === 0 ? (
+            <div className="cfg-xbar-bd-row c-tertiary">还没有可分析的配置内容。</div>
+          ) : (
+            breakdown.items.map((it) => (
+              <div key={it.key} className="cfg-xbar-bd-row">
+                <span className="cfg-xbar-bd-name">
+                  {it.label}
+                  {it.count > 0 ? `（${it.count} ${it.unit}）` : ''}
+                </span>
+                <span className="cfg-xbar-bd-bar">
+                  <span
+                    className={`cfg-xbar-bd-fill ${it.textLike ? 'is-text' : ''}`}
+                    style={{ width: `${Math.min(100, Math.round((it.bytes / Math.max(1, breakdown.total)) * 100))}%` }}
+                  />
+                </span>
+                <span className="cfg-xbar-bd-bytes">{it.bytes.toLocaleString('en-US')} B</span>
+              </div>
+            ))
+          )}
+          <Typography.Text
+            type="tertiary"
+            size="small"
+            style={{ display: 'block', marginTop: 6, fontSize: 11, lineHeight: 1.6 }}
+          >
+            按「最值得先动」排序。各项之和可能大于总量（同一段字节会被多处归因），
+            看<b>相对大小</b>即可：占比最高的一项就是减重的首选。
+            手填文案（区块名 / 占位提示 / 只读提示）可直接精简，不动结构。
+          </Typography.Text>
+        </div>
+      ) : null}
       <Typography.Text
         type="tertiary"
         size="small"

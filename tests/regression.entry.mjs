@@ -11,7 +11,7 @@ import { computeConditionalState } from '../src/hooks/useConditional';
 import { validateForm } from '../src/utils/validator';
 import { submitForm } from '../src/services/recordService';
 import { __setAppForTest as selectBaseForTest } from '../src/services/appContext';
-import { serializeConfig, hydrateConfig, judgeConfigSize, describeSizeOverflow, ADDON_CONFIG_LIMIT } from '../src/services/configSize';
+import { serializeConfig, hydrateConfig, judgeConfigSize, describeSizeOverflow, ADDON_CONFIG_LIMIT, estimateConfigBytes, measureConfigSize, analyzeConfigSize } from '../src/services/configSize';
 import { stableStringify, sameContent, contentFingerprint } from '../src/utils/stableJson';
 import { resolveRefOptions, getOptionRefDependencies, hasOptionRef, conditionSpecOf } from '../src/utils/optionRef';
 import { extractOptionTexts } from '../src/utils/cellText';
@@ -8257,6 +8257,350 @@ async function run() {
     check('F51 ★★ 体积条样式已定义（.cfg-xbar 及其超限/接近上限两态）',
       /\.cfg-xbar\b/.test(cssSrc51) && /\.cfg-xbar\.is-near/.test(cssSrc51) &&
         /\.cfg-xbar\.is-over/.test(cssSrc51), null);
+  }
+
+  /**
+   * F52 —— 配置无损瘦身 + 体积构成分析（2026-11-09）
+   *
+   * 背景：用户实测配置 11616 B / 113% 被宿主拒绝保存。根因不是配置太多，
+   *   而是持久化层把**代码自己的缺省值**也写进了磁盘：
+   *     {"fieldId":"f1","visible":true,"required":false,"readonly":false,"label":"字段1"}
+   *   其中 visible/required/readonly 都能由还原侧按缺省补回，label 在未改过时
+   *   等于字段名（hydrate 会补）。条件规则的 tableId 亦可由 fieldId 反查。
+   *
+   * 本组要守住的**功能等价**边界（这是「不误伤既有功能」的核心）：
+   *   ① 三态字段的值必须**存得进、读得回**（true/false 都要能区分默认）；
+   *   ② 用户**改过**的 label / sectionName 一个都不能丢；
+   *   ③ 条件规则的 tableId 剥离后必须能从字段反推还原；
+   *   ④ 往返一遍后，所有用户决策字段与原值逐一相等。
+   */
+  {
+    const fsp = await import('node:fs/promises');
+    const B = (data) => estimateConfigBytes(serializeConfig(data));
+    const mkField = (id, extra = {}) => ({
+      fieldId: id, fieldName: '字段' + id, fieldType: 3,
+      visible: true, required: false, readonly: false, label: '字段' + id,
+      ...extra,
+    });
+
+    // ---------- ① 三态默认值不落盘 ----------
+    const thinDefault = serializeConfig({
+      forms: [{ id: 'f', version: '1', formTitle: 't', mainTable: { tableId: 't1', fields: [mkField('a1')] }, subTables: [], conditionalRules: [] }],
+      defaultFormId: 'f',
+    });
+    const f0 = thinDefault.forms[0].mainTable.fields[0];
+    check('F52 ★★★ 缺省值不落盘：visible:true / required:false / readonly:false 全部不写',
+      f0.visible === undefined && f0.required === undefined && f0.readonly === undefined, f0);
+    check('F52 ★★★ label 等于字段名时不落盘（还原侧会用字段名补回）',
+      f0.label === undefined, f0);
+    check('F52 ★★★ 但 fieldId 必须保留（这是唯一的定位键）', f0.fieldId === 'a1', f0);
+
+    // ---------- ② 非缺省值必须落盘（三态可区分，本项目在 allowAddRows 上踩过坑）----------
+    const thinNonDefault = serializeConfig({
+      forms: [{
+        id: 'f', version: '1', formTitle: 't',
+        mainTable: {
+          tableId: 't1',
+          fields: [
+            mkField('a1', { visible: false, required: true, readonly: true, label: '自定义标签' }),
+            mkField('a2', { visible: true, required: false, readonly: false }),
+          ],
+        },
+        subTables: [], conditionalRules: [],
+      }],
+      defaultFormId: 'f',
+    });
+    const nf = (id) => thinNonDefault.forms[0].mainTable.fields.find((x) => x.fieldId === id);
+    check('F52 ★★★ visible=false 必须落盘（否则「隐藏字段」刷新后全部冒出来）',
+      nf('a1')?.visible === false, nf('a1'));
+    check('F52 ★★★ required=true 必须落盘（否则必填校验失效）',
+      nf('a1')?.required === true, nf('a1'));
+    check('F52 ★★★ readonly=true 必须落盘（否则只读字段变成可改）',
+      nf('a1')?.readonly === true, nf('a1'));
+    check('F52 ★★★ 改过的 label 必须落盘（否则配置者自定义的标签静默丢失）',
+      nf('a1')?.label === '自定义标签', nf('a1'));
+    check('F52 ★★ 非缺省的字段不写冗余键（a2 全缺省 → 只剩 fieldId）',
+      JSON.stringify(nf('a2')) === '{"fieldId":"a2"}', nf('a2'));
+
+    // ---------- ③ 瘦身确实省字节（用真实规模对比）----------
+    const bigForm52 = (id, n, long = false) => ({
+      id, version: '1.0.0', formTitle: '表单' + id, themeColor: '#3370ff',
+      mainTable: {
+        tableId: 'tblM' + id, tableName: '主表' + id,
+        fields: Array.from({ length: n }, (_, i) => mkField('m' + id + '_' + i, long ? { placeholder: '这是一段较长的占位提示文案用于测试' } : {})),
+      },
+      subTables: [], conditionalRules: [],
+    });
+    const lean30 = B({ forms: [bigForm52('A', 30)], defaultFormId: 'A' });
+    check('F52 ★★★ 30 字段表单瘦身后 ≤1200 B（改造前为 2239 B，压缩 >45%）',
+      lean30 > 0 && lean30 <= 1200, { lean30 });
+
+    // ---------- ④ 条件规则剥离可推导 tableId ----------
+    const thinRule = serializeConfig({
+      forms: [{
+        id: 'f', version: '1', formTitle: 't',
+        mainTable: { tableId: 'tblM', fields: [mkField('m1'), mkField('m2')] },
+        subTables: [], conditionalRules: [{
+          ruleId: 'r1',
+          trigger: { tableId: 'tblM', fieldId: 'm1', operator: 'equals', value: 'x' },
+          actions: [{ tableId: 'tblM', type: 'show', fieldIds: ['m2'] }],
+        }],
+      }],
+      defaultFormId: 'f',
+    });
+    const r52 = thinRule.forms[0].conditionalRules[0];
+    check('F52 ★★★ 条件规则的 trigger.tableId 不落盘（可由 fieldId 反查所属表）',
+      r52.trigger.tableId === undefined, r52.trigger);
+    check('F52 ★★★ 条件规则的 action.tableId 不落盘（同上）',
+      r52.actions[0].tableId === undefined, r52.actions[0]);
+    check('F52 ★★★ 但规则的业务内容一个不丢（ruleId/fieldId/operator/value/type/fieldIds）',
+      r52.ruleId === 'r1' && r52.trigger.fieldId === 'm1' && r52.trigger.operator === 'equals' &&
+        r52.trigger.value === 'x' && r52.actions[0].type === 'show' &&
+        JSON.stringify(r52.actions[0].fieldIds) === '["m2"]', r52);
+
+    // ---------- ⑤ 区块名：有值就一律落盘（2026-11-10 修正）----------
+    /**
+     * 🔴 上一版做的是「sectionName === tableName 就剥离」，理由是「读回会回退到表名，
+     *   显示一致」。这个理由是**错的**，用户实测暴露：
+     *   配置面板选表后会自动把区块名填成表名（SubTableConfig 的 onChange），
+     *   于是最常见的「用户没改区块名」恰好命中剥离条件 → 落盘 undefined
+     *   → 读回只能靠 `tableNames.get(tableId)`，而该映射在 getTableMetaList 抛错时
+     *   是空 Map → 渲染式 `sectionName || tableName || '子表N'` 落到兜底
+     *   → 界面显示「子表1」「子表2」。
+     *   结论：区块名是用户决策，补回依赖一次可能失败的网络调用，不属于等价变换。
+     */
+    const thinSection = serializeConfig({
+      forms: [{
+        id: 'f', version: '1', formTitle: 't',
+        mainTable: { tableId: 't1', tableName: '真实表名', sectionName: '真实表名', fields: [mkField('a1')] },
+        subTables: [
+          { tableId: 's1', tableName: '子表名', sectionName: '改过的区块名', linkFieldId: 'lk', fields: [mkField('b1')], allowMultiple: true },
+          { tableId: 's2', tableName: '另一子表', sectionName: '另一子表', linkFieldId: 'lk2', fields: [mkField('b2')], allowMultiple: true },
+        ],
+        conditionalRules: [],
+      }],
+      defaultFormId: 'f',
+    });
+    check('F52 ★★★ 区块名等于表名时**也要存**（不得依赖读回时的表名映射）',
+      thinSection.forms[0].mainTable.sectionName === '真实表名', thinSection.forms[0].mainTable);
+    check('F52 ★★★ 改过的区块名必须存（否则自定义区块名静默丢失）',
+      thinSection.forms[0].subTables[0].sectionName === '改过的区块名', thinSection.forms[0].subTables[0]);
+    check('F52 ★★★ 子表区块名等于表名时**也要存**（原「不存」正是「子表1」的直接成因）',
+      thinSection.forms[0].subTables[1].sectionName === '另一子表', thinSection.forms[0].subTables[1]);
+
+    // ---------- ⑥ 往返等价：全字段配置 → 瘦身 → hydrate → 逐字段比对 ----------
+    const rich52 = {
+      id: 'f52', version: '1.0.0', formTitle: '合同登记', formDescription: '说明',
+      themeColor: '#1d4ed8',
+      mainTable: {
+        tableId: 'tblM52', tableName: '合同主表', sectionName: '基本信息', columns: 2,
+        fields: [
+          { fieldId: 'a1', fieldName: '合同号', fieldType: 3, visible: true, required: true, readonly: false, label: '合同编号', placeholder: '如 HT-001' },
+          { fieldId: 'a2', fieldName: '客户', fieldType: 3, visible: false, required: false, readonly: false, label: '客户' },
+          { fieldId: 'a3', fieldName: '金额', fieldType: 2, visible: true, required: false, readonly: true, label: '金额' },
+          { fieldId: 'a4', fieldName: '备注', fieldType: 1, visible: true, required: false, readonly: false, label: '备注', unique: { enabled: true, message: '重复' }, defaultToCurrentUser: false },
+        ],
+      },
+      subTables: [{
+        tableId: 'tblS52', tableName: '明细', sectionName: '产品明细', linkFieldId: 'lk52',
+        allowMultiple: true, maxRows: 50, layout: 'table',
+        fields: [
+          { fieldId: 'b1', fieldName: '产品', fieldType: 3, visible: true, required: true, readonly: false, label: '产品名称' },
+        ],
+      }],
+      conditionalRules: [{
+        ruleId: 'r1', trigger: { tableId: 'tblM52', fieldId: 'a1', operator: 'equals', value: 'x' },
+        actions: [{ tableId: 'tblS52', type: 'hide', fieldIds: ['b1'] }],
+      }],
+      recordEdit: { enabled: true, filter: { mineOnly: false, conditions: [{ fieldId: 'a1', operator: 'is', value: 'v' }] }, summaryFieldIds: ['a1', 'a2', 'a3'], sortFieldId: 'a1', statusFieldId: 'a2', editableStatusValues: ['待处理'], allowAddRows: false, readonlyHint: '只读' },
+    };
+    const thin52 = serializeConfig({ forms: [rich52], defaultFormId: 'f52' });
+    const stored52 = JSON.parse(JSON.stringify(thin52));
+    const metaBase52 = {
+      getTableMetaList: async () => [{ id: 'tblM52', name: '合同主表' }, { id: 'tblS52', name: '明细' }],
+      getTableById: async (tid) => ({
+        getFieldMetaList: async () => (tid === 'tblM52'
+          ? [['a1', '合同号', 3], ['a2', '客户', 3], ['a3', '金额', 2], ['a4', '备注', 1]]
+          : [['b1', '产品', 3]]
+        ).map(([id, name, type]) => ({ id, name, type })),
+      }),
+    };
+    selectBaseForTest({ base: metaBase52 });
+    const hyd52 = await hydrateConfig(stored52);
+    const hForm = hyd52.forms[0];
+    const hMain = hForm.mainTable.fields;
+    const hSub = hForm.subTables[0].fields;
+
+    check('F52 ★★★ hydrate 后 fieldName/fieldType 从 base 补回',
+      hMain.find((f) => f.fieldId === 'a1')?.fieldName === '合同号' &&
+        hMain.find((f) => f.fieldId === 'a1')?.fieldType === 3, hMain[0]);
+    check('F52 ★★★ 改过的 label 往返后不变（配置者自定义标签不丢）',
+      hMain.find((f) => f.fieldId === 'a1')?.label === '合同编号', hMain.find((f) => f.fieldId === 'a1'));
+    check('F52 ★★★ 未改过的 label 用字段名补回',
+      hMain.find((f) => f.fieldId === 'a2')?.label === '客户', hMain.find((f) => f.fieldId === 'a2'));
+    check('F52 ★★★ 三态值往返后与来源一致（可区分「显式 false」与「缺省」）',
+      hMain.find((f) => f.fieldId === 'a2')?.visible === false &&
+        hMain.find((f) => f.fieldId === 'a1')?.required === true &&
+        hMain.find((f) => f.fieldId === 'a3')?.readonly === true, hMain);
+    check('F52 ★★★ 缺省的字段往返后仍是缺省语义（visible=true / required=false / readonly=false）',
+      hMain.find((f) => f.fieldId === 'a1')?.visible === true &&
+        hMain.find((f) => f.fieldId === 'a2')?.required === false &&
+        hMain.find((f) => f.fieldId === 'a1')?.readonly === false, hMain.find((f) => f.fieldId === 'a1'));
+    check('F52 ★★★ 复杂字段配置（unique / defaultToCurrentUser）往返不丢',
+      hMain.find((f) => f.fieldId === 'a4')?.unique?.enabled === true &&
+        hMain.find((f) => f.fieldId === 'a4')?.defaultToCurrentUser === false, hMain.find((f) => f.fieldId === 'a4'));
+    check('F52 ★★★ placeholder 往返不丢',
+      hMain.find((f) => f.fieldId === 'a1')?.placeholder === '如 HT-001', hMain.find((f) => f.fieldId === 'a1'));
+    check('F52 ★★★ 条件规则 tableId 由 fieldId 反推还原（trigger + action 都要）',
+      hForm.conditionalRules[0]?.trigger?.tableId === 'tblM52' &&
+        hForm.conditionalRules[0]?.actions?.[0]?.tableId === 'tblS52', hForm.conditionalRules[0]);
+    check('F52 ★★★ 规则业务内容往返后完全一致',
+      hForm.conditionalRules[0]?.trigger?.value === 'x' &&
+        hForm.conditionalRules[0]?.actions?.[0]?.type === 'hide', hForm.conditionalRules[0]);
+    check('F52 ★★★ 主表 columns / sectionName 往返不丢',
+      hForm.mainTable.columns === 2 && hForm.mainTable.sectionName === '基本信息', hForm.mainTable);
+    check('F52 ★★★ 子表 sectionName / layout / maxRows 往返不丢',
+      hForm.subTables[0].sectionName === '产品明细' && hForm.subTables[0].layout === 'table' &&
+        hForm.subTables[0].maxRows === 50, hForm.subTables[0]);
+    check('F52 ★★★ recordEdit 全量往返不丢（含三态 allowAddRows=false / mineOnly=false）',
+      hForm.recordEdit?.enabled === true && hForm.recordEdit?.allowAddRows === false &&
+        hForm.recordEdit?.filter?.mineOnly === false &&
+        JSON.stringify(hForm.recordEdit?.summaryFieldIds) === '["a1","a2","a3"]' &&
+        hForm.recordEdit?.readonlyHint === '只读', hForm.recordEdit);
+    check('F52 ★★★ 子表 link 字段不在 fields 里（历史行为不变）',
+      !hSub.some((f) => f.fieldId === 'lk52'), hSub);
+
+    // ---------- ⑦ 体积压缩比（整体）----------
+    const full52 = estimateConfigBytes({ forms: [rich52], defaultFormId: 'f52' });
+    const leanBytes52 = B({ forms: [rich52], defaultFormId: 'f52' });
+    check('F52 ★★★ 真实配置整体压缩 >30%（本样例完整形态 vs 瘦身形态）',
+      leanBytes52 < full52 * 0.7, { full52, leanBytes52 });
+
+    // ---------- ⑧ 构成分析：与体积判定同源 ----------
+    const bd52 = analyzeConfigSize({ forms: [rich52], defaultFormId: 'f52' }, { baseToken: 'tk52' });
+    const mv52 = measureConfigSize({ forms: [rich52], defaultFormId: 'f52' }, { baseToken: 'tk52' });
+    check('F52 ★★★ 构成分析的总字节 = measureConfigSize 的字节（必须同源，否则两个数字互相矛盾）',
+      bd52.total === mv52.bytes, { bd: bd52.total, measure: mv52.bytes });
+    check('F52 ★★★ 构成分析至少给出字段/规则两类（能指明该动哪里）',
+      bd52.items.some((i) => i.key === 'fields') && bd52.items.some((i) => i.key === 'rules'), bd52.items.map((i) => i.key));
+    check('F52 ★★ 构成分析按开销降序（最值得动的一类排最前）',
+      bd52.items.every((it, i) => i === 0 || bd52.items[i - 1].bytes >= it.bytes), bd52.items.map((i) => i.bytes));
+    check('F52 ★★ 构成分析对 null / 空配置不崩（返回空列表）',
+      analyzeConfigSize(null).items.length === 0 && analyzeConfigSize({ forms: [] }).items.length === 0, null);
+    const textItem52 = analyzeConfigSize({ forms: [bigForm52('T', 20, true)], defaultFormId: 'T' }).items.find((i) => i.key === 'texts');
+    check('F52 ★★★ 有长文案时「手填文案」类开销 >0（且标记为可精简，UI 高亮）',
+      !!textItem52 && textItem52.bytes > 0 && textItem52.textLike === true, textItem52);
+
+    // ---------- ⑧.5 区块名不得依赖「表名映射可用」----------
+    const sizeSrc52 = await fsp.readFile(new URL('../src/services/configSize.ts', import.meta.url), 'utf8');
+    /**
+     * 🔴 用户实测缺陷的定向回归（2026-11-10）。
+     *
+     * 现象：区块名自定义后，刷新仍显示「子表1」「子表2」。
+     * 根因链（已实测复现）：
+     *   ① 「区块名等于表名就剥离」→ 完全不含用户手填内容的配置，落盘 sectionName = undefined；
+     *   ② 读回依赖 `tableNames.get(tableId)`；
+     *   ③ `safeGetTableNameMap()` 在 getTableMetaList 抛错时返回**空 Map**；
+     *   ④ 渲染式 `sectionName || tableName || '子表N'` → 落到兜底 → 显示「子表1」。
+     *
+     * 这里锁死三条：① 无所谓是否等于表名，一律落盘；
+     *             ② getTableMetaList 挂掉时仍能显示正确区块名（getName 兜底）；
+     *             ③ 两条通道全挂时也不得退化成「子表N」（靠落盘的 sectionName 自救）。
+     */
+    const secForms52 = {
+      forms: [{
+        id: 'sec1', version: '1', formTitle: 't',
+        mainTable: {
+          tableId: 'tblSecM', tableName: '客户档案', sectionName: '客户档案', // 自动填充 = 表名
+          fields: [mkField('sm1')],
+        },
+        subTables: [
+          // ① 未自定义（自动填成表名）—— 这是最常见形态
+          { tableId: 'tblSecS1', tableName: '联系人', sectionName: '联系人', linkFieldId: 'lk1', fields: [mkField('ss1')], allowMultiple: true },
+          // ② 自定义过
+          { tableId: 'tblSecS2', tableName: '附件清单', sectionName: '上传的附件', linkFieldId: 'lk2', fields: [mkField('ss2')], allowMultiple: true },
+        ],
+        conditionalRules: [],
+      }],
+      defaultFormId: 'sec1',
+    };
+    const thinSec52 = serializeConfig(secForms52);
+    check('F52r ★★★ 未自定义的区块名（=表名）也必须落盘，四类全部都在',
+      thinSec52.forms[0].mainTable.sectionName === '客户档案' &&
+        thinSec52.forms[0].subTables[0].sectionName === '联系人' &&
+        thinSec52.forms[0].subTables[1].sectionName === '上传的附件',
+      thinSec52.forms[0]);
+
+    const secFieldsOf = (tid) =>
+      tid === 'tblSecM' ? [{ id: 'sm1', name: '客户名称', type: 1 }]
+        : tid === 'tblSecS1' ? [{ id: 'ss1', name: '姓名', type: 1 }]
+          : [{ id: 'ss2', name: '文件名', type: 1 }];
+
+    /** 只给 getFieldMetaList，getTableMetaList 抛错、getName 也抛错 —— 最坏情况 */
+    const worstBase52 = {
+      getTableMetaList: async () => { throw new Error('rpc unsupported'); },
+      getTableById: async (tid) => ({
+        getName: async () => { throw new Error('getName unsupported'); },
+        getFieldMetaList: async () => secFieldsOf(tid),
+      }),
+    };
+    selectBaseForTest({ base: worstBase52 });
+    const hydWorst52 = await hydrateConfig(JSON.parse(JSON.stringify(thinSec52)));
+    const wf52 = hydWorst52.forms[0];
+    const shownOf = (sec, tbl, fb) => sec || tbl || fb;
+    check('F52r ★★★ 表名两条通道全挂时，子表区块名仍不退化（用户实测的「子表1」根因）',
+      shownOf(wf52.subTables[0].sectionName, wf52.subTables[0].tableName, '子表1') === '联系人',
+      { sectionName: wf52.subTables[0].sectionName, tableName: wf52.subTables[0].tableName });
+    check('F52r ★★★ 表名两条通道全挂时，自定义区块名与主表区块名同样保住',
+      shownOf(wf52.subTables[1].sectionName, wf52.subTables[1].tableName, '子表2') === '上传的附件' &&
+        shownOf(wf52.mainTable.sectionName, wf52.mainTable.tableName, '主表信息') === '客户档案',
+      { sub2: wf52.subTables[1].sectionName, main: wf52.mainTable.sectionName });
+
+    /** getTableMetaList 挂掉但 getName 可用 —— 第二道防线应把表名补回来 */
+    const getNameBase52 = {
+      getTableMetaList: async () => { throw new Error('rpc unsupported'); },
+      getTableById: async (tid) => ({
+        getName: async () => ({ tblSecM: '客户档案', tblSecS1: '联系人', tblSecS2: '附件清单' })[tid] ?? '',
+        getFieldMetaList: async () => secFieldsOf(tid),
+      }),
+    };
+    selectBaseForTest({ base: getNameBase52 });
+    const hydName52 = await hydrateConfig(JSON.parse(JSON.stringify(thinSec52)));
+    const nf52 = hydName52.forms[0];
+    check('F52r ★★★ getTableMetaList 不可用时用 getName 兜底补回表名',
+      nf52.mainTable.tableName === '客户档案' && nf52.subTables[0].tableName === '联系人',
+      { main: nf52.mainTable.tableName, sub: nf52.subTables[0].tableName });
+
+    // 源码级：两条防线都不能被悄悄删掉
+    check('F52r ★★★ 序列化侧区块名已改为「有值就存」（不再比较 tableName）',
+      /\.\.\.\(form\.mainTable\?\.sectionName\s*\?\s*\{\s*sectionName:\s*form\.mainTable\.sectionName\s*\}/.test(sizeSrc52) &&
+        /\.\.\.\(s\.sectionName\s*\?\s*\{\s*sectionName:\s*s\.sectionName\s*\}/.test(sizeSrc52), null);
+    check('F52r ★★★ hydrate 侧保留 getName 兜底通道',
+      /getName\?\.\(\)/.test(sizeSrc52) && /missingIds\.size\s*>\s*0/.test(sizeSrc52), null);
+
+    // ---------- ⑨ 静默丢失防线：新增持久化字段必须登记 ----------
+    check('F52 ★★★ 三态瘦身名单存在（visible 缺省真 / required+readonly 缺省假）',
+      /DEFAULT_TRUE_FIELDS[\s\S]{0,120}'visible'/.test(sizeSrc52) &&
+        /DEFAULT_FALSE_FIELDS[\s\S]{0,160}'required'[\s\S]{0,40}'readonly'/.test(sizeSrc52), null);
+    check('F52 ★★★ normalize 侧仍是「缺省即还原」语义（剥离才安全）',
+      /visible:\s*stub\.visible\s*!==\s*false/.test(sizeSrc52) &&
+        /required:\s*!!stub\.required/.test(sizeSrc52) &&
+        /readonly:\s*!!stub\.readonly/.test(sizeSrc52), null);
+    check('F52 ★★★ 条件规则仍保留「字段反查 tableId」的还原逻辑（剥离才安全）',
+      /r\.trigger\?\.tableId\s*\|\|\s*fieldTableMap\.get/.test(sizeSrc52) &&
+        /a\.tableId\s*\|\|\s*fieldTableMap\.get/.test(sizeSrc52), null);
+    check('F52 ★★ hydrate 里 label 缺失时用字段名补回',
+      /if\s*\(!base\.label\)\s*base\.label\s*=\s*m\.name/.test(sizeSrc52), null);
+
+    // ---------- ⑩ 构成分析接入 UI（不是只写了个没人用的函数）----------
+    const barSrc52 = await fsp.readFile(new URL('../src/components/ConfigPanel/ConfigTransferBar.tsx', import.meta.url), 'utf8');
+    check('F52 ★★★ 体积条调用了 analyzeConfigSize（构成分析真的接上了）',
+      /analyzeConfigSize\s*\(/.test(barSrc52), null);
+    check('F52 ★★ 构成分析面板可展开/收起（默认收起，不占配置区空间）',
+      /showBreakdown/.test(barSrc52) && /useState\(false\)/.test(barSrc52), null);
+    const cssSrc52 = await fsp.readFile(new URL('../src/App.css', import.meta.url), 'utf8');
+    check('F52 ★★ 构成分析样式已定义（条形 + 文案类高亮）',
+      /\.cfg-xbar-bd-row/.test(cssSrc52) && /\.cfg-xbar-bd-fill\.is-text/.test(cssSrc52), null);
   }
 
   const failed = results.filter((r) => !r.pass);

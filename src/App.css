@@ -2006,3 +2006,54 @@ button {
 .cfg-xbar-hint.c-danger { color: var(--danger); }
 .cfg-xbar-hint.c-warning { color: #b45309; }
 .cfg-xbar-hint.c-tertiary { color: var(--muted); }
+/* ---------- 体积构成分析（展开区） ---------- */
+.cfg-xbar-breakdown-toggle {
+  margin-top: 2px;
+  /* 按钮左对齐、不占满整行，视觉上与导出行区分开 */
+  display: flex;
+  justify-content: flex-start;
+}
+.cfg-xbar-breakdown {
+  margin-top: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.6);
+}
+.cfg-xbar-bd-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  line-height: 2;
+}
+.cfg-xbar-bd-name {
+  flex: 0 0 150px;
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.cfg-xbar-bd-bar {
+  flex: 1 1 auto;
+  height: 6px;
+  border-radius: 3px;
+  background: var(--line);
+  overflow: hidden;
+}
+.cfg-xbar-bd-fill {
+  display: block;
+  height: 100%;
+  border-radius: 3px;
+  background: #7f77dd;
+}
+/* 手填文案类高亮成橙色：它是最容易、也最应该先动的一类 */
+.cfg-xbar-bd-fill.is-text {
+  background: #ef9f27;
+}
+.cfg-xbar-bd-bytes {
+  flex: 0 0 64px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+}
