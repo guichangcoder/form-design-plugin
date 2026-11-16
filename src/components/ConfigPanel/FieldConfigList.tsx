@@ -1,15 +1,16 @@
 import React, { useState } from 'react';
 import { FieldType } from '@lark-base-open/js-sdk';
-import { DateAutoFillConfig, FieldConfig, FormFieldRef, OptionReference, UNIQUE_CHECKABLE_TYPES } from '../../types';
+import { DateAutoFillConfig, FieldConfig, FormFieldRef, OptionReference, PersonReference, UNIQUE_CHECKABLE_TYPES } from '../../types';
 import { FIELD_TYPE_LABEL } from '../../utils/fieldMapper';
 import { FieldTypeIcon } from '../../utils/fieldTypeIcons';
 import { describeOffset } from '../../utils/dateCalc';
 import { Button, Input, Switch, Typography } from '@douyinfe/semi-ui';
-import { IconSearch, IconLink, IconCalendar, IconLayers } from '@douyinfe/semi-icons';
+import { IconSearch, IconLink, IconCalendar, IconLayers, IconMember } from '@douyinfe/semi-icons';
 import { canConfigFormRef, canConfigOptionRef } from '../../utils/configEntry';
 import { OptionRefEditor } from './OptionRefEditor';
 import { DateAutoFillEditor } from './DateAutoFillEditor';
 import { FormRefEditor, RefBlockOption } from './FormRefEditor';
+import { PersonRefEditor } from './PersonRefEditor';
 
 interface Props {
   fields: FieldConfig[];
@@ -61,6 +62,8 @@ export function FieldConfigList({ fields, onChange, currentTableId, otherBlocks 
   const [formRefEditIndex, setFormRefEditIndex] = useState<number | null>(null);
   // 日期联动预填编辑器：正在编辑的字段索引（null = 关闭）
   const [dateEditIndex, setDateEditIndex] = useState<number | null>(null);
+  // 人员名册引用编辑器：正在编辑的字段索引（null = 关闭）
+  const [personRefEditIndex, setPersonRefEditIndex] = useState<number | null>(null);
 
   /** 是否可用「表单取值」：调用方提供了其它区块候选（旧调用方不传 → 入口不出现，零变化） */
   const formRefAvailable = (otherBlocks?.length ?? 0) > 0;
@@ -262,6 +265,18 @@ export function FieldConfigList({ fields, onChange, currentTableId, otherBlocks 
                     默认当前用户
                   </label>
                 )}
+                {isUserField(f.fieldType) && (
+                  <Button
+                    size="small"
+                    theme="borderless"
+                    type={f.personRef ? 'primary' : 'tertiary'}
+                    icon={<IconMember />}
+                    onClick={() => setPersonRefEditIndex(idx)}
+                    title="候选来自受控的员工名册表（由管理员维护、全员可读），因此不受「本表记录可见范围」限制 —— 部分权限的用户也能搜到指定人员"
+                  >
+                    {f.personRef ? '已启用名册引用' : '人员名册引用…'}
+                  </Button>
+                )}
               </div>
             )}
           </div>
@@ -304,6 +319,17 @@ export function FieldConfigList({ fields, onChange, currentTableId, otherBlocks 
           onSave={(formRef: FormFieldRef | undefined) => {
             update(formRefEditIndex, { formRef });
             setFormRefEditIndex(null);
+          }}
+        />
+      )}
+      {personRefEditIndex !== null && fields[personRefEditIndex] && (
+        <PersonRefEditor
+          visible
+          field={fields[personRefEditIndex]}
+          onCancel={() => setPersonRefEditIndex(null)}
+          onSave={(personRef: PersonReference | undefined) => {
+            update(personRefEditIndex, { personRef });
+            setPersonRefEditIndex(null);
           }}
         />
       )}

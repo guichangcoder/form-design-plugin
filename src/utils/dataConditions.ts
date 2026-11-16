@@ -33,6 +33,12 @@ export interface TableRefLike {
 
 export interface FieldRefLike {
   optionRef?: { tableId?: string; fieldId?: string } | null;
+  /**
+   * ★ 人员名册引用（2026-11-14 新增）。
+   * 与 optionRef 同类：源表是**只读引用**，不在主/子表里，但跨 base 校验与
+   * 诊断逐表探测都必须覆盖它，否则「名册表跨了 base」会被漏检。
+   */
+  personRef?: { tableId?: string; fieldId?: string } | null;
 }
 
 /**
@@ -41,7 +47,7 @@ export interface FieldRefLike {
  * 覆盖三类引用：
  *   ① 主表；
  *   ② 子表（写入目标）；
- *   ③ **选项引用的源表**（只读，但 View 态同样需要授权）——这是本次缺陷漏掉的一类。
+ *   ③ **选项引用的源表 / 人员名册源表**（只读，但跨 base 校验与诊断逐表探测都要覆盖）。
  *
  * @param forms 全部表单（多表单共用同一份 dataConditions 声明集）
  */
@@ -57,16 +63,24 @@ export function collectDeclaredTableIds(
     out.push(v);
   };
 
+  /** 字段上的只读引用表（optionRef / personRef）——两类形态一致，一并收集 */
+  const pushFieldRefs = (fields?: FieldRefLike[] | null) => {
+    for (const f of fields ?? []) {
+      push(f?.optionRef?.tableId);
+      push(f?.personRef?.tableId);
+    }
+  };
+
   for (const form of forms ?? []) {
     if (!form) continue;
     const main = form.mainTable;
     push(main?.tableId);
-    // 主表字段上的选项引用
-    for (const f of main?.fields ?? []) push(f?.optionRef?.tableId);
-    // 子表本身 + 子表字段上的选项引用
+    // 主表字段上的只读引用
+    pushFieldRefs(main?.fields);
+    // 子表本身 + 子表字段上的只读引用
     for (const sub of form.subTables ?? []) {
       push(sub?.tableId);
-      for (const f of sub?.fields ?? []) push(f?.optionRef?.tableId);
+      pushFieldRefs(sub?.fields);
     }
   }
   return out;

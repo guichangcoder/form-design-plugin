@@ -14,6 +14,14 @@ import { __setAppForTest as selectBaseForTest } from '../src/services/appContext
 import { serializeConfig, hydrateConfig, judgeConfigSize, describeSizeOverflow, ADDON_CONFIG_LIMIT, estimateConfigBytes, measureConfigSize, analyzeConfigSize } from '../src/services/configSize';
 import { stableStringify, sameContent, contentFingerprint } from '../src/utils/stableJson';
 import { resolveRefOptions, getOptionRefDependencies, hasOptionRef, conditionSpecOf } from '../src/utils/optionRef';
+import {
+  hasPersonRef,
+  extractPersonCandidates,
+  resolvePersonCandidates,
+  mergeWithSelf,
+  filterPersonCandidates,
+  buildPersonNameMap,
+} from '../src/utils/personRef';
 import { extractOptionTexts } from '../src/utils/cellText';
 import { applyDateOffset, isSameInstant, describeOffset, toDateOrNull } from '../src/utils/dateCalc';
 import { applyAutoFill, markManualEdits, resolveAutoFill, findAutoFillCycles, wouldCreateAutoFillCycle } from '../src/utils/dateAutoFill';
@@ -8601,6 +8609,296 @@ async function run() {
     const cssSrc52 = await fsp.readFile(new URL('../src/App.css', import.meta.url), 'utf8');
     check('F52 ★★ 构成分析样式已定义（条形 + 文案类高亮）',
       /\.cfg-xbar-bd-row/.test(cssSrc52) && /\.cfg-xbar-bd-fill\.is-text/.test(cssSrc52), null);
+  }
+
+  /**
+   * F53 —— 人员名册引用（方案 B，2026-11-14）
+   *
+   * 需求：可编辑的人员字段，部分权限的用户点开下拉**只能选到自己**。
+   * 根因两层（平台限制，非插件缺陷）：
+   *   ① SDK 无通讯录接口 → 原生人员字段靠宿主组件渲染，插件 iframe 拿不到；
+   *   ② 缺省候选来自「本字段历史人员」，以打开者身份读 → 只返回其有权限的记录。
+   *
+   * 方案：候选改读**受控员工名册表**的人员列（管理员维护、全员可读）。
+   *
+   * 🔴 本组测试的重点不是「有没有这段代码」，而是**真实调用纯函数**验证产出：
+   *   人员单元格 → 候选对象数组（{id,name}），绝不是字符串。
+   *   若把人员单元格按 optionRef 的文本模型处理，会得到「显示正常、写入失败」的假象
+   *   （写入契约 IOpenUser[] 需要 id），所以这里必须锁死「值域是对象」。
+   */
+  {
+    // ---------- ① hasPersonRef：配置完整性判定 ----------
+    check('F53 ★★★ 未配置 / 只配一半 时不走名册通道（否则候选会空）',
+      hasPersonRef({}) === false &&
+        hasPersonRef({ personRef: undefined }) === false &&
+        hasPersonRef({ personRef: { tableId: 't1' } }) === false &&
+        hasPersonRef({ personRef: { fieldId: 'f1' } }) === false &&
+        hasPersonRef({ personRef: { tableId: '', fieldId: 'f1' } }) === false,
+      null);
+    check('F53 ★★★ tableId + fieldId 都在才算配好',
+      hasPersonRef({ personRef: { tableId: 't1', fieldId: 'f1' } }) === true, null);
+
+    // ---------- ② extractPersonCandidates：单元格 → 候选（值域是对象！） ----------
+    const cell53 = [
+      { id: 'ou_a', name: '张三' },
+      { id: 'ou_b', name: undefined, enName: 'Li Si' },
+      null,
+      { name: '没有id的脏数据' },
+      { id: '  ou_c  ', name: '王五' },
+    ];
+    const one53 = extractPersonCandidates(cell53);
+    check('F53 ★★★ 人员单元格解析出对象数组（不是字符串！这是与 optionRef 的根本差异）',
+      Array.isArray(one53) &&
+        one53.length === 3 &&
+        typeof one53[0] === 'object' &&
+        one53[0].id === 'ou_a' &&
+        one53[0].name === '张三',
+      one53);
+    check('F53 ★★★ 没有 id 的项必须丢弃（留着会让用户选中后提交失败）',
+      one53.every((p) => !!p.id) && !one53.some((p) => p.name === '没有id的脏数据'), one53);
+    check('F53 ★★ id 两端空白被裁掉（否则写入的 open_id 带空格会失败）',
+      one53.some((p) => p.id === 'ou_c'), one53);
+    check('F53 ★★ 只留 id/name/enName（剥掉整行元数据，避免内存膨胀）',
+      Object.keys(one53[0]).every((k) => ['id', 'name', 'enName'].includes(k)), one53[0]);
+    check('F53 ★★ 非数组 / null / 空值 一律返回空数组，绝不抛错',
+      extractPersonCandidates(null).length === 0 &&
+        extractPersonCandidates(undefined).length === 0 &&
+        extractPersonCandidates('张三').length === 0 &&
+        extractPersonCandidates([]).length === 0,
+      null);
+
+    // ---------- ③ resolvePersonCandidates：多记录 → 候选池 ----------
+    const recs53 = [
+      { fields: { f_person: [{ id: 'ou_a', name: '张三' }, { id: 'ou_b', name: '李四' }] } },
+      { fields: { f_person: [{ id: 'ou_a', name: '张三' }] } }, // 重复：应去重
+      { fields: { f_person: [{ id: 'ou_c', name: '张三' }] } }, // 同名不同人：不去重！
+      { fields: { f_person: [] } }, // 空值不占位
+      { fields: {} }, // 没有该字段的行跳过
+    ];
+    const pool53 = resolvePersonCandidates(recs53, 'f_person');
+    check('F53 ★★★ 多记录展开 + 按 id 去重 + 保序（张三/李四/张三(ou_c)）',
+      pool53.length === 3 &&
+        pool53[0].id === 'ou_a' &&
+        pool53[1].id === 'ou_b' &&
+        pool53[2].id === 'ou_c',
+      pool53.map((p) => p.id));
+    check('F53 ★★★ 同名不同人**不能**去重（id 才是身份，重名是常态）',
+      pool53.filter((p) => p.name === '张三').length === 2, pool53);
+    check('F53 ★★★ fieldId 为空时返回空数组（不误读其他列）',
+      resolvePersonCandidates(recs53, '').length === 0 &&
+        resolvePersonCandidates(recs53, '  ').length === 0,
+      null);
+    check('F53 ★★ 先出现的记录没带 name、后来的带了 → 补上真名（不丢可读信息）',
+      (() => {
+        const r = resolvePersonCandidates(
+          [
+            { fields: { f_person: [{ id: 'ou_x' }] } },
+            { fields: { f_person: [{ id: 'ou_x', name: '补上的名字' }] } },
+          ],
+          'f_person'
+        );
+        return r.length === 1 && r[0].name === '补上的名字';
+      })(),
+      null);
+
+    // ---------- ④ mergeWithSelf：并入当前用户 ----------
+    const me53 = { id: 'ou_me' };
+    const merged53 = mergeWithSelf(pool53, me53, true);
+    check('F53 ★★★ includeSelf 时当前用户在队首（名册没收录本人时也能选到自己）',
+      merged53.length === 4 && merged53[0].id === 'ou_me', merged53.map((p) => p.id));
+    check('F53 ★★★ includeSelf=false 时不并入',
+      mergeWithSelf(pool53, me53, false).length === 3, null);
+    check('F53 ★★★ 名册已收录本人时**不重复添加**',
+      (() => {
+        const m = mergeWithSelf([{ id: 'ou_me', name: '我本人' }, { id: 'ou_a', name: '张三' }], me53, true);
+        return m.length === 2 && m.filter((p) => p.id === 'ou_me').length === 1;
+      })(),
+      null);
+    check('F53 ★★ me 为空时安全返回（不产生无 id 的候选）',
+      mergeWithSelf(pool53, null, true).length === 3 &&
+        mergeWithSelf(pool53, { id: '' }, true).length === 3,
+      null);
+
+    // ---------- ⑤ filterPersonCandidates：本地关键字搜索 ----------
+    const searchPool53 = [
+      { id: 'ou_a', name: '张三' },
+      { id: 'ou_b', name: '李四', enName: 'Li Si' },
+      { id: 'ou_c', name: '王五' },
+    ];
+    check('F53 ★★★ 按姓名搜索命中（名册全量在手 → 本地过滤，不依赖服务端 filter）',
+      filterPersonCandidates(searchPool53, '张').length === 1 &&
+        filterPersonCandidates(searchPool53, '张')[0].id === 'ou_a',
+      null);
+    check('F53 ★★ 按英文名搜索命中（大小写不敏感）',
+      filterPersonCandidates(searchPool53, 'li si').length === 1, null);
+    check('F53 ★★ 按 id 搜索命中（便于排查）',
+      filterPersonCandidates(searchPool53, 'ou_c').length === 1, null);
+    check('F53 ★★★ 空关键字返回全部（不复制、不截断）',
+      filterPersonCandidates(searchPool53, '').length === 3 &&
+        filterPersonCandidates(searchPool53, '   ').length === 3,
+      null);
+    check('F53 ★★ 无匹配时返回空数组（如实空，不是「全部」）',
+      filterPersonCandidates(searchPool53, '不存在的人').length === 0, null);
+
+    // ---------- ⑥ buildPersonNameMap：绝不把 id 当姓名 ----------
+    const nm53 = buildPersonNameMap([
+      { id: 'ou_a', name: '张三' },
+      { id: 'ou_b', enName: 'Li Si' },
+      { id: 'ou_c' }, // 无名 → 不映射（由 personLabel 兜底为中性文案）
+    ]);
+    check('F53 ★★★ 只要真名进映射；无名的**绝不**把 id 当姓名',
+      nm53.get('ou_a') === '张三' &&
+        nm53.get('ou_b') === 'Li Si' &&
+        !nm53.has('ou_c'),
+      [...nm53.entries()]);
+
+    // ---------- ⑦ 序列化往返：personRef 必须落盘且能读回 ----------
+    const personForm53 = {
+      id: 'pf53',
+      version: '1.0.0',
+      formTitle: '人员名册测试',
+      mainTable: {
+        tableId: 'tblPF53',
+        tableName: '合同',
+        sectionName: '合同',
+        fields: [
+          {
+            fieldId: 'f_owner',
+            fieldName: '负责人',
+            fieldType: FieldType.User,
+            visible: true,
+            required: false,
+            personRef: { tableId: 'tblRoster53', fieldId: 'f_roster_person', includeSelf: true },
+          },
+          {
+            fieldId: 'f_plain',
+            fieldName: '普通人员',
+            fieldType: FieldType.User,
+            visible: true,
+            required: false,
+          },
+        ],
+      },
+      subTables: [],
+      conditionalRules: [],
+    };
+    const thin53 = serializeConfig({ forms: [personForm53], defaultFormId: 'pf53' });
+    const thinOwner53 = thin53.forms[0].mainTable.fields[0];
+    check('F53 ★★★ personRef 在瘦身形态里**必须存在**（漏登记 → 保存成功、刷新后候选退回只剩自己）',
+      !!thinOwner53.personRef &&
+        thinOwner53.personRef.tableId === 'tblRoster53' &&
+        thinOwner53.personRef.fieldId === 'f_roster_person',
+      thinOwner53);
+    check('F53 ★★★ 未配置 personRef 的字段不落盘该键（不占字节）',
+      thinOwner53.personRef !== undefined &&
+        thin53.forms[0].mainTable.fields[1].personRef === undefined,
+      thin53.forms[0].mainTable.fields[1]);
+
+    /**
+     * 🔴 调 hydrateConfig 之前**必须**注入 mock base。
+     * 否则 `getBaseOrThrow()` 会走永不 resolve 的宿主代理 → 整轮测试**静默卡死**
+     * （没有「=== x/y 通过 ===」这一行、exit=0，极易被误判成通过）。这是本项目反复踩过的坑。
+     */
+    selectBaseForTest({
+      base: {
+        getTableMetaList: async () => [{ id: 'tblPF53', name: '合同' }],
+        getTableById: async () => ({
+          getFieldMetaList: async () => [
+            { id: 'f_owner', name: '负责人', type: FieldType.User },
+            { id: 'f_plain', name: '普通人员', type: FieldType.User },
+          ],
+        }),
+      },
+    });
+    const back53 = await hydrateConfig(thin53);
+    const backOwner53 = back53.forms[0].mainTable.fields[0];
+    check('F53 ★★★ 往返后 personRef 完整还原（写入 ≡ 读回）',
+      !!backOwner53.personRef &&
+        backOwner53.personRef.tableId === 'tblRoster53' &&
+        backOwner53.personRef.fieldId === 'f_roster_person',
+      backOwner53);
+    check('F53 ★★★ 还原后 hasPersonRef 为真（渲染层真的会切到名册通道）',
+      hasPersonRef(backOwner53) === true, backOwner53);
+
+    // ---------- ⑧ 名册表必须进「引用表收集集」（跨 base 校验 + 诊断逐表探测） ----------
+    const { buildDataConditions, collectDeclaredTableIds } = await import(
+      '../src/utils/dataConditions.ts'
+    );
+    const dcForm53 = {
+      mainTable: {
+        tableId: 'tblMain53',
+        fields: [{ personRef: { tableId: 'tblRoster53', fieldId: 'f_roster_person' } }],
+      },
+      subTables: [
+        {
+          tableId: 'tblSub53',
+          fields: [{ personRef: { tableId: 'tblRosterSub53', fieldId: 'f_x' } }],
+        },
+      ],
+    };
+    const collected53 = collectDeclaredTableIds([dcForm53]);
+    check('F53 ★★★ 主表字段的 personRef 源表被收集（否则跨 base 校验会漏检）',
+      collected53.includes('tblRoster53'), collected53);
+    check('F53 ★★★ 子表字段的 personRef 源表也被收集',
+      collected53.includes('tblRosterSub53'), collected53);
+    check('F53 ★★ 收集集去重、含主表与子表本身',
+      collected53.includes('tblMain53') &&
+        collected53.includes('tblSub53') &&
+        new Set(collected53).size === collected53.length,
+      collected53);
+
+    // ---------- ⑨ buildDataConditions 仍只授权主表一条（名册表不能塞进去） ----------
+    const dc53 = buildDataConditions([dcForm53], 'tblMain53', 'tk53');
+    check('F53 ★★★ dataConditions 仍只有主表一条（多塞会被宿主丢弃，连带授权靠 link）',
+      dc53.length === 1 && dc53[0].tableId === 'tblMain53', dc53);
+
+    // ---------- ⑩ 反向注入防线：关键实现点必须在源码里成立 ----------
+    // fsp 在 F52 组内是块级作用域，这里单独引一次（不要依赖外层变量）
+    const fsp53 = await import('node:fs/promises');
+    const prSrc53 = await fsp53.readFile(new URL('../src/utils/personRef.ts', import.meta.url), 'utf8');
+    check('F53 ★★★ 候选抽取只收有 id 的项（源码级锁死，防回退）',
+      /if\s*\(!id\)\s*continue/.test(prSrc53), null);
+    check('F53 ★★★ 去重键是 id 而非 name（同名不同人必须都保留）',
+      /seen\.has\(p\.id\)/.test(prSrc53), null);
+
+    const sizeSrc53 = await fsp53.readFile(new URL('../src/services/configSize.ts', import.meta.url), 'utf8');
+    check('F53 ★★★ personRef 已登记 KEEP_FIELDS（否则保存时被剥离）',
+      /KEEP_FIELDS[\s\S]{0,900}'personRef'/.test(sizeSrc53), null);
+    check('F53 ★★★ personRef 已在 untrimField 里还原',
+      /personRef:\s*stub\.personRef/.test(sizeSrc53), null);
+    check('F53 ★★ 构成分析也覆盖 personRef（展示口径与判定链路同源）',
+      /stripOptionRefs[\s\S]{0,700}fd\.personRef\s*=\s*undefined/.test(sizeSrc53), null);
+
+    const dcSrc53 = await fsp53.readFile(new URL('../src/utils/dataConditions.ts', import.meta.url), 'utf8');
+    // 🔴 断言必须计数量：主表字段与子表字段是**两处**调用同一 pushFieldRefs，
+    //    只改一处时「出现过一次」型断言仍会绿（本项目踩过的假绿坑）。
+    check('F53 ★★★ 收集 personRef 表 id 时主表与子表两处都覆盖',
+      (dcSrc53.match(/pushFieldRefs\(/g) ?? []).length >= 2 &&
+        /push\(f\?\.personRef\?\.tableId\)/.test(dcSrc53),
+      null);
+
+    const selSrc53 = await fsp53.readFile(new URL('../src/components/FormRenderer/PersonSelector.tsx', import.meta.url), 'utf8');
+    check('F53 ★★★ PersonSelector 真的接了 personRef prop（不是只加了类型）',
+      /personRef=\{field\.personRef\}/.test(
+        await fsp53.readFile(new URL('../src/components/FormRenderer/FieldRenderer.tsx', import.meta.url), 'utf8')
+      ),
+      null);
+    check('F53 ★★★ 名册通道只在「配置完整」时启用（只配一半不切换）',
+      /const\s+useRoster\s*=\s*hasPersonRef/.test(selSrc53), null);
+    check('F53 ★★★ 名册缓存只存「完整且无错」的结果（失败不入缓存，否则整会话没候选）',
+      /if\s*\(!r\.error\s*&&\s*r\.complete\)\s*rosterCache\.set/.test(selSrc53), null);
+    check('F53 ★★★ 读取失败必须如实提示（不静默留个空下拉）',
+      /读取名册表失败/.test(selSrc53), null);
+    check('F53 ★★ 名册通道用本地 filter + onSearch（不依赖服务端 filter）',
+      /filter=\{useRoster\s*\?\s*true\s*:\s*fuzzyOptionFilter\}/.test(selSrc53) &&
+        /onSearch=\{useRoster\s*\?/.test(selSrc53),
+      null);
+
+    const editorSrc53 = await fsp53.readFile(new URL('../src/components/ConfigPanel/PersonRefEditor.tsx', import.meta.url), 'utf8');
+    check('F53 ★★★ 配置端只列「人员字段」作为候选列（一张表一个人员字段）',
+      /m\.type\s*===\s*FieldType\.User/.test(editorSrc53), null);
+    check('F53 ★★★ 配置端如实说明「名册表要对填写者可读」这一前提',
+      /对\*\*填写者\*\*可读/.test(editorSrc53), null);
   }
 
   const failed = results.filter((r) => !r.pass);

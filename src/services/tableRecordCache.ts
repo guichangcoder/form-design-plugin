@@ -15,6 +15,7 @@
  */
 import { getBase, getBaseStrict, getBaseToken, getDashboard, getTableStrict, BASE_NOT_BOUND_MSG } from './appContext';
 import { stringifyCellValue, extractOptionTexts } from '../utils/cellText';
+import { resolvePersonCandidates, type PersonCandidate } from '../utils/personRef';
 
 /**
  * 🔴 读表统一入口：先做「数据源绑定」校验，再取表实例。
@@ -111,7 +112,6 @@ const headCache = new Map<string, Promise<HeadResult<any>>>();
 /** 任务键：按「表 + 列 / 行 / 条件 / 选项穷举」维度生成，供缓存查询与测试使用 */
 export const taskKey = (tableId: string, kind: 'col' | 'row' | 'cond' | 'optval', fieldId?: string) =>
   fieldId ? `${kind}:${tableId}:${fieldId}` : `${kind}:${tableId}`;
-
 /**
  * 首屏取一页记录，**sort 失败自动降级**为不排序重试。
  * 部分宿主对 `sort` 支持不完整，若直接抛错会导致下拉全空 —— 降级可保底可用。
@@ -1623,6 +1623,98 @@ export function enumerateFieldValuesByColumn(
     }
   })();
   return { cancel: () => { cancelled = true; }, promise };
+}
+
+/**
+ * ★ 人员名册候选枚举（2026-11-14 新增，方案 B）。
+ *
+ * 与 `enumerateRefOptions` 的关系：**同源的读表路径（getRecordsByPage 分页），
+ * 不同的产出结构**。引用选项产出 `string[]`（选项名），本引擎产出 `PersonCandidate[]`
+ * （`{id,name}`）—— 因为人员字段的写入契约是 `IOpenUser[]`，只需要 `id`，
+ * 把人员单元格转成字符串会得到「显示正常、写入失败」的假象（见 utils/personRef.ts 头注）。
+ *
+ * 🔴 为什么复用 `scanRowsByConditionsLocal` 而不是另写分页循环：
+ *   那条路径的失败语义已经过 7 轮线上打磨 —— **失败必须如实带 error**，
+ *   绝不把「读不到」伪装成「空且完整」（本项目在引用选项上正是踩过这个坑：
+ *   第 0 页就抛错时 truncated 仍为 false → 上层判 complete=true → 写进无 TTL 缓存
+ *   → 该字段在本次会话内永远没有候选）。
+ *   所以这里直接把 error 透传给调用方，由调用方决定文案与是否缓存。
+ *
+ * ★ 名册表规模可控（管理员维护的员工表，通常几百到几千人），
+ *   因此采取「翻到底取回全部」而非「只取首页」：员工姓名需要能**全局搜索**，
+ *   只取 200 条会让「搜不到某个同事」。仍加页数上限与时间预算兜底，
+ *   到顶时如实标 `truncated`（不静默截断）。
+ */
+export interface PersonRosterResult {
+  /** 候选人员（已按 id 去重、保序） */
+  people: PersonCandidate[];
+  /** 是否翻到底（true = 候选完整） */
+  complete: boolean;
+  /** 达到页数/时间上限（结果可能不全，须如实提示） */
+  truncated: boolean;
+  /** 已扫描的记录数 */
+  scanned: number;
+  /** 服务端总记录数（宿主返回时才有） */
+  total?: number;
+  /** 失败原因（失败 ≠ 空结果！有 error 时不得判「空且完整」） */
+  error?: string;
+}
+
+/**
+ * 枚举名册表的人员候选。
+ *
+ * @param tableId 名册源表 ID
+ * @param fieldId 名册表中的人员字段 ID（一张表一个人员字段）
+ */
+export function enumeratePersonRoster(
+  tableId: string,
+  fieldId: string,
+  opts?: {
+    onPeople?: (people: PersonCandidate[]) => void;
+    maxPages?: number;
+    timeBudgetMs?: number;
+    /** 增量回调：每页扫完把「当前累计候选」给调用方（用于渐进渲染） */
+    onProgress?: (scanned: number, total?: number) => void;
+  }
+): { cancel: () => void; promise: Promise<PersonRosterResult> } {
+  // 人员字段全表扫描没有服务端过滤条件（名册就是要拿全部人），conditions 传空数组
+  const { cancel, done } = scanRowsByConditionsLocal(tableId, [], {
+    maxPages: opts?.maxPages ?? DISTINCT_SCAN_MAX_PAGES,
+    timeBudgetMs: opts?.timeBudgetMs ?? DISTINCT_SCAN_TIME_BUDGET_MS,
+    onProgress: opts?.onProgress,
+  });
+
+  const promise = (async (): Promise<PersonRosterResult> => {
+    const r = await done;
+    // ★ 人员单元格 → 候选对象（纯函数：展开多值、按 id 去重、剥掉多余字段）
+    const people = resolvePersonCandidates(
+      r.rows.map((row) => ({ fields: row.fields, recordId: row.recordId })),
+      fieldId
+    );
+    if (people.length) opts?.onPeople?.(people);
+    try {
+      return {
+        people,
+        // 🔴 只有「扫描成功 + 未截断」才算完整。有 error 时绝不报 complete。
+        complete: !r.truncated && !r.error,
+        truncated: r.truncated,
+        scanned: r.scanned,
+        total: r.total,
+        error: r.error,
+      };
+    } catch (e) {
+      return {
+        people,
+        complete: false,
+        truncated: false,
+        scanned: r.scanned,
+        total: r.total,
+        error: (e as Error)?.message ?? String(e),
+      };
+    }
+  })();
+
+  return { cancel, promise };
 }
 
 /**

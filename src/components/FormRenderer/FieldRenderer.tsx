@@ -360,11 +360,16 @@ export function FieldRenderer({
       );
 
     case FieldType.User:
-      // 人员字段：以人员选择器形式录入（候选来自本字段历史人员 + 当前用户）
+      // 人员字段：以人员选择器形式录入。
+      // 候选来源两条通道（见 PersonSelector）：
+      //   ① 未配置 personRef（缺省）→ 本字段历史人员 + 当前用户（行为与旧版完全一致）；
+      //   ② 已配置 personRef → 读「受控名册表」的人员列 + 当前用户，
+      //      从而让部分权限用户也能搜到全公司指定人员（不受本表记录可见范围限制）。
       return (
         <PersonSelector
           tableId={tableId}
           fieldId={field.fieldId}
+          personRef={field.personRef}
           value={(value as BitableUser[]) || []}
           onChange={onChange}
           disabled={disabled}

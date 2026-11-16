@@ -56,6 +56,7 @@ const KEEP_FIELDS: ReadonlyArray<keyof FieldConfig> = [
   'unique',        // 用户决策（唯一性校验开关与提示文案）
   'dateAutoFill',  // 用户决策（日期联动预填：来源字段/偏移，体积很小）
   'defaultToCurrentUser', // ★ 用户决策（人员字段默认值＝当前用户，布尔值）
+  'personRef',     // ★ 用户决策（人员名册引用：源表 + 人员字段，体积很小）2026-11-14
   // ⚠️ 新增任何字段级配置都必须登记到这里，否则保存时被剥离 → 发布后该配置静默丢失
   // 注：未来若加 order/width 等用户决策字段，记得也加进来
 ] as const;
@@ -125,6 +126,7 @@ function untrimField(stub: any): FieldConfig {
     unique: stub.unique,
     dateAutoFill: stub.dateAutoFill,
     defaultToCurrentUser: stub.defaultToCurrentUser,
+    personRef: stub.personRef,
   };
 }
 
@@ -507,17 +509,23 @@ export function analyzeConfigSize(
     return d;
   };
 
-  /** 选项引用（optionRef / formRef）：从源表动态取选项的配置 */
+  /**
+   * 只读引用类配置（optionRef / formRef / personRef）：从别处动态取值的配置。
+   * 🔴 新增此类配置时必须一并纳入，否则「构成分析」会低估这类开销，
+   *   与 `measureConfigSize` 的结论产生偏差（本项目铁律：展示口径必须与判定链路同源）。
+   */
   const stripOptionRefs = (d: PluginData): PluginData => {
     for (const f of d.forms) {
       for (const fd of f.mainTable?.fields ?? []) {
         fd.optionRef = undefined;
         fd.formRef = undefined;
+        fd.personRef = undefined;
       }
       for (const s of f.subTables ?? []) {
         for (const fd of s.fields ?? []) {
           fd.optionRef = undefined;
           fd.formRef = undefined;
+          fd.personRef = undefined;
         }
       }
     }
@@ -596,7 +604,7 @@ export function analyzeConfigSize(
     },
     {
       key: 'optionRefs',
-      label: '选项引用',
+      label: '引用类配置',
       bytes: costOf(stripOptionRefs),
       count: 0,
       unit: '处',
