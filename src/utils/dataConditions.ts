@@ -39,6 +39,18 @@ export interface FieldRefLike {
    * 诊断逐表探测都必须覆盖它，否则「名册表跨了 base」会被漏检。
    */
   personRef?: { tableId?: string; fieldId?: string } | null;
+  /**
+   * ★ 客户档案录入（2026-12-03 新增）**没有 tableId** —— 它引用的是一个
+   * **外部 HTTP 接口**（自建代理），不是多维表格里的某张表。
+   *
+   * 🔴 因此这里**刻意不收集任何表 id**，也**绝不可以**为它往
+   * `dataConditions` 里加一条：那会挤掉唯一的主表授权位（宿主只认一组条件），
+   * 导致整份配置读不到主表数据。
+   * 之所以仍在本接口里显式声明一个占位注释，是为了让后来者一眼看到
+   * 「这个功能不在表授权体系内」，而不是以为漏写了收集逻辑。
+   * （`configTransfer.collectConfigTableIds` 同理，不需要改口径。）
+   */
+  customerLookup?: { enabled?: boolean } | null;
 }
 
 /**

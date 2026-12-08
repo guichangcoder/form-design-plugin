@@ -703,6 +703,21 @@ export default function App() {
       forms: forms2,
       defaultFormId,
       baseToken: baseToken || data?.baseToken || undefined,
+      /**
+       * 🔴🔴 表单级「客户档案录入接口」注册表**必须随整份配置写回**（2026-12-07 缺陷修复）。
+       *
+       * 原实现只重组了 `forms` / `defaultFormId` / `baseToken` 三样，**漏掉了 customerApis**。
+       * 后果：配置者在「05 客户档案录入接口」里填好地址与判重契约、点保存 →
+       *   `saveConfig` 把整份 customConfig **覆盖式**写回，而这份 payload 里根本没有
+       *   customerApis 键 → 注册表被静默抹掉 → 刷新回配置态一片空白、必须重新填写。
+       *
+       * 🔴 为什么这个缺陷能长期存活：体积校验（10240）与「写入≡读回」自校验都只比对
+       *   **本次写进去的那份**，两边一致就报「保存成功」—— 缺的字段不在任何一侧出现，
+       *   两道闸门都查不出来。属于「静默丢失用户决策配置」这一类，本项目最不能容忍。
+       *
+       * 取值为**草稿优先**（配置者刚在面板里改的），回退到已保存的（编辑场景草稿不带注册表）。
+       */
+      customerApis: form.customerApis ?? data?.customerApis,
     };
     try {
       const r = await save(next);
@@ -808,6 +823,15 @@ export default function App() {
       forms: imported.forms,
       defaultFormId: imported.defaultFormId,
       baseToken: baseToken || imported.baseToken || undefined,
+      /**
+       * 🔴🔴 同样必须带上 `customerApis`（2026-12-07 缺陷修复，与 handleSaveForm 同源）。
+       *
+       * 原实现漏掉它 → 导入一份「含客户档案录入接口」的配置后，注册表被整份覆盖抹掉，
+       * 所有 `customerLookup` 字段立刻报「接口不可用」。
+       * 这里以**导入文件里的注册表为准**（导入的语义就是「用这份文件覆盖当前配置」）；
+       * 逐份表单的 `form.customerApis` 是历史遗留形态，作为兜底来源之一。
+       */
+      customerApis: imported.customerApis ?? imported.forms.find((f) => f.customerApis)?.customerApis,
     });
   };
 
@@ -1120,7 +1144,16 @@ export default function App() {
                   「上次的配置没保存上」。实际上配置在，只是预览没接上初始值。
               */}
               {(previewDraft ?? dashConfigInitial)?.mainTable?.tableId ? (
-                <FormRenderer config={(previewDraft ?? dashConfigInitial)!} preview />
+                <FormRenderer
+                  config={(previewDraft ?? dashConfigInitial)!}
+                  /**
+                   * ★ 预览态也要传注册表 —— 否则「左预览」里已开启客户档案录入的字段
+                   *   会报「尚未配置任何外部接口」，与右侧配置面板的状态**互相打架**，
+                   *   用户看到会以为配置没生效。草稿优先，回退已保存的（2026-12-07 修复）。
+                   */
+                  customerApis={previewDraft?.customerApis ?? data?.customerApis}
+                  preview
+                />
               ) : (
                 <div className="app-config-preview-empty">
                   <div style={{ fontSize: 32, marginBottom: 8 }}>👀</div>
@@ -1145,6 +1178,7 @@ export default function App() {
                  */
                 key={`${baseToken || 'no-base'}#${draftMountKey(dashConfigInitial?.id, dashConfigInitial)}`}
                 initialConfig={dashConfigInitial}
+                initialCustomerApis={data?.customerApis}
                 appMode
                 baseToken={baseToken}
                 onBaseChange={handleBaseChange}
@@ -1163,6 +1197,7 @@ export default function App() {
                   <ConfigTransferBar
                     draftForm={(previewDraft ?? dashConfigInitial) as FormPluginConfig}
                     allForms={data?.forms ?? []}
+                    customerApis={previewDraft?.customerApis ?? data?.customerApis}
                     defaultFormId={dashFormId ?? undefined}
                     baseToken={baseToken}
                     onImport={handleImportConfig}
@@ -1190,6 +1225,7 @@ export default function App() {
              */
             key={`edit#${editorTarget.id}#${draftMountKey(editorTarget.id, editorTarget)}`}
             initialConfig={editorTarget}
+            initialCustomerApis={data?.customerApis}
             onSave={handleSaveForm}
             onCancel={() => {
               setEditorTarget(null);
@@ -1201,6 +1237,7 @@ export default function App() {
               <ConfigTransferBar
                 draftForm={editDraft ?? editorTarget}
                 allForms={data?.forms ?? []}
+                customerApis={editDraft?.customerApis ?? editorTarget?.customerApis ?? data?.customerApis}
                 defaultFormId={data?.defaultFormId}
                 baseToken={baseToken}
                 onImport={handleImportConfig}
@@ -1221,6 +1258,11 @@ export default function App() {
         {showDirect && directForm && (
           <RecordEditShell
             config={directForm}
+            /**
+             * 🔴 填写态必须传注册表：它属 `PluginData` 顶层、**不在 `directForm` 里**。
+             *   漏传 → 所有客户名称字段报「尚未配置任何外部接口」（2026-12-07 修复）。
+             */
+            customerApis={data?.customerApis}
             onBackToConfig={handleBack}
             metaStale={metaStale}
             onReloadMeta={handleReloadMeta}
@@ -1231,6 +1273,7 @@ export default function App() {
         {showFill && activeForm && (
           <RecordEditShell
             config={activeForm}
+            customerApis={data?.customerApis}
             onBackToConfig={handleBack}
             metaStale={metaStale}
             onReloadMeta={handleReloadMeta}

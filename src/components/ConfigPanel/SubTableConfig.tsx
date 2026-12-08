@@ -4,6 +4,7 @@ import { useFieldMeta } from '../../hooks/useFieldMeta';
 import { getLinkFields, metaToFieldConfig } from '../../services/baseService';
 import { resolveSubLayout } from '../../utils/subTableLayout';
 import { FieldConfigList } from './FieldConfigList';
+import type { CustomerApiConfig } from '../../types';
 import { RefBlockOption } from './FormRefEditor';
 import { Select, Switch, InputNumber, Input, Button, Typography } from '@douyinfe/semi-ui';
 import { IconClose } from '@douyinfe/semi-icons';
@@ -15,11 +16,22 @@ interface Props {
   mainTableId?: string;
   /** ★ 本表单全部区块（含主表与其它子表）：供「表单取值」选择来源 */
   otherBlocks?: RefBlockOption[];
+  /** ★ 表单级「客户档案录入接口」注册表：透传给字段列表，供文本字段选择接口 */
+  customerApis?: CustomerApiConfig[];
   onChange: (sub: SubTableConfig) => void;
   onRemove: () => void;
 }
 
-export function SubTableConfig({ sub, index, tables, mainTableId, otherBlocks, onChange, onRemove }: Props) {
+export function SubTableConfig({
+  sub,
+  index,
+  tables,
+  mainTableId,
+  otherBlocks,
+  customerApis,
+  onChange,
+  onRemove,
+}: Props) {
   const { fields } = useFieldMeta(sub.tableId || undefined);
   const [linkFields, setLinkFields] = useState<{ fieldId: string; fieldName: string }[]>([]);
 
@@ -215,6 +227,7 @@ export function SubTableConfig({ sub, index, tables, mainTableId, otherBlocks, o
               onChange={(f) => onChange({ ...sub, fields: f })}
               currentTableId={sub.tableId}
               otherBlocks={otherBlocks}
+              customerApis={customerApis}
             />
           </div>
         </>

@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { FieldType } from '@lark-base-open/js-sdk';
 import {
   ConditionalState,
+  CustomerApiConfig,
   FieldConfig,
   FormPluginConfig,
   FormValues,
@@ -17,9 +18,17 @@ import {
   checkOneValue,
   loadAllExistingValues,
   noteSubmittedValues,
+  checkLibraryDuplicates,
   FULL_SCAN_TOTAL_LIMIT,
 } from '../../services/uniqueCheck';
+import { checkCustomerDup } from '../../services/customerApi';
+import { resolveCustomerApi } from '../../utils/customerLookup';
 import { resolveAutoFill, markManualEdits } from '../../utils/dateAutoFill';
+/**
+ * 🔴 查重口径（表内 / 档案库 / 无）的唯一定义源在 configEntry.dupModeOf ——
+ *   `uniqueFields` 收集必须与运行时 `isUniqueChecked` **同源**，否则会给不执行的字段挂徽标。
+ */
+import { dupModeOf } from '../../utils/configEntry';
 import {
   applyUserDefaults,
   formHasAnyUserDefault,
@@ -50,13 +59,32 @@ import {
   loadDraft,
   saveDraft,
 } from '../../services/draftService';
-import { Button, Typography } from '@douyinfe/semi-ui';
+import { Button, Modal, Typography } from '@douyinfe/semi-ui';
 import { MainForm } from './MainForm';
 import { SubForm } from './SubForm';
+import { CustomerLookupProvider } from './CustomerLookupContext';
 import { IconSend, IconSave } from '@douyinfe/semi-icons';
 
 interface Props {
   config: FormPluginConfig;
+  /**
+   * ★ **表单级「客户档案录入接口」注册表**（2026-12-07 缺陷修复）。
+   *
+   * 🔴🔴 为什么必须独立成 prop，而不能读 `config.customerApis`：
+   *   `config` 是 `FormPluginConfig`（**单份表单**），而注册表在数据模型上属
+   *   `PluginData`（**整份配置**）的顶层 —— 单份表单上那个键**恒为 undefined**。
+   *   原实现两处都写 `config.customerApis`（判重解析 + Provider），
+   *   于是运行时永远拿不到接口 → 每个字段都报「尚未配置任何外部接口，请联系表单配置者…」，
+   *   而配置者在「05 客户档案录入接口」里明明填好了地址（保存也确实成功）。
+   *
+   * 🔴 为什么这个缺陷能躲过 ⑰ 组断言：那组断言落在**保存 payload 的组装点**
+   *   （`handleSaveForm` / `import` / `ConfigPanel 接收`），证明的是「写进去的能读回来」；
+   *   而本缺陷在**读取侧的层级错位** —— payload 组装得完全正确，只是渲染时读错了对象。
+   *   又一次「断言作用域与被验证代码不同宽」（§16）。
+   *
+   * 缺省（不传）→ 回落 `config.customerApis`，保证旧调用方（外部集成/测试）零破坏。
+   */
+  customerApis?: CustomerApiConfig[];
   onBackToConfig?: () => void;
   /**
    * 配置态实时预览模式（应用模式「左预览+右配置」布局）：
@@ -114,7 +142,15 @@ function SectionHead({ num, title, desc }: { num?: string; title: string; desc?:
   );
 }
 
-export function FormRenderer({ config, onBackToConfig, preview, metaStale, onReloadMeta, baseToken }: Props) {
+export function FormRenderer({ config, customerApis, onBackToConfig, preview, metaStale, onReloadMeta, baseToken }: Props) {
+  /**
+   * ★ **本渲染实例实际可用的接口注册表**（2026-12-07 缺陷修复）。
+   *
+   * 🔴 取值口径单点：**prop 优先，回落 `config.customerApis`**。
+   *   全部下游（判重解析、Provider 注入）都只认这个局部量，
+   *   **不再各写一遍 `config.customerApis`** —— 两处各写必出「只改一处」。
+   */
+  const apis = customerApis ?? config.customerApis;
   const [mainValues, setMainValues] = useState<FormValues>(() => initMainValues(config));
   const [subValues, setSubValues] = useState<Record<string, FormValues[]>>(() =>
     initSubValues(config)
@@ -160,9 +196,17 @@ export function FormRenderer({ config, onBackToConfig, preview, metaStale, onRel
     () => {
       const out: { tableId: string; fieldId: string; label: string; message?: string }[] = [];
       const push = (tableId: string, f: FieldConfig) => {
-        if (!f.unique?.enabled) return;
+        /**
+         * 🔴🔴 用 `dupModeOf(f) === 'table'` 而不是裸取 `f.unique?.enabled`（2026-12-08）：
+         *   唯一性校验与「客户档案库判重」是**二选一**。存量配置里两键可能同时为真，
+         *   而运行时 `isUniqueChecked` 会判为 `'library'`、让表内校验**不跑**。
+         *   若这里仍按 `f.unique.enabled` 收集，就会给一个**不会执行的字段**挂上
+         *   「唯一性校验中」的徽标、还预加载它的全量取值 —— 用户看到「在查」却永远没结果。
+         *   口径必须与运行时**同源**（都走 `dupModeOf`）。
+         */
+        if (dupModeOf(f) !== 'table') return;
         if (!UNIQUE_CHECKABLE_TYPES.includes(f.fieldType)) return;
-        out.push({ tableId, fieldId: f.fieldId, label: f.label || f.fieldName || f.fieldId, message: f.unique.message });
+        out.push({ tableId, fieldId: f.fieldId, label: f.label || f.fieldName || f.fieldId, message: f.unique?.message });
       };
       config.mainTable.fields.forEach((f) => push(config.mainTable.tableId, f));
       config.subTables.forEach((s) => s.fields.forEach((f) => push(s.tableId, f)));
@@ -632,6 +676,100 @@ export function FormRenderer({ config, onBackToConfig, preview, metaStale, onRel
         return;
       }
 
+      /**
+       * ★ 客户档案库判重（外部查重，2026-12-04）。
+       *
+       * 用户原话：「判断客户重复的接口会返回 IsNULL 这个字段，如果返回重复，
+       *   请弹出提示框『此客户已存在』，如果返回不重复则校验通过，可以写入。」
+       *
+       * 🔴 顺序：放在**表内查重之后**。表内查重是纯本地/服务端读表，快且几乎不会失败；
+       *   外部接口慢且可能挂 —— 先做便宜的，能让「表内就重复」的情况立刻返回，
+       *   不必白等一次外部请求（企业库按次计费，也不要浪费配额）。
+       *
+       * 🔴 三态必须分开处置（缺一不可）：
+       *   - 有命中重复 → **弹提示框**（用户点名要的交互）+ 阻止写入；
+       *   - 无法校验   → **阻止写入**并说明原因（绝不静默放行，那等于校验形同虚设）；
+       *   - 全部通过   → 放行。
+       */
+      try {
+        const lib = await checkLibraryDuplicates(
+          config,
+          mainValues,
+          subValues,
+          cond,
+          (apiId) => resolveCustomerApi(apis, apiId).api,
+          (api, value) => {
+            if (!api) {
+              return Promise.resolve({
+                verdict: 'unknown' as const,
+                message: '',
+                reason: '未找到该字段引用的外部接口（可能已被删除），无法校验客户是否已存在。',
+              });
+            }
+            return checkCustomerDup(api, value);
+          }
+        );
+
+        if (lib.hits.length > 0) {
+          const first = lib.hits[0];
+          // 多行/多字段时，把其余命中一并列出，避免用户改一个又撞一个
+          const more =
+            lib.hits.length > 1
+              ? `\n\n另有 ${lib.hits.length - 1} 处也重复：` +
+                lib.hits
+                  .slice(1)
+                  .map((h) => `「${h.label}${h.rowIndex !== undefined ? ` 第 ${h.rowIndex + 1} 行` : ''}」${h.value}`)
+                  .join('、')
+              : '';
+          Modal.error({
+            title: first.message || '此客户已存在',
+            content: (
+              <div style={{ lineHeight: 1.8 }}>
+                <div>
+                  字段「{first.label}
+                  {first.rowIndex !== undefined ? `（第 ${first.rowIndex + 1} 行）` : ''}」的值
+                  <b>「{first.value}」</b>在客户档案库中已存在，不能重复创建。
+                </div>
+                {more && <div style={{ whiteSpace: 'pre-wrap', marginTop: 6 }}>{more}</div>}
+                <div style={{ marginTop: 8, color: '#86909c', fontSize: 12 }}>
+                  请确认是否已有该客户的记录；若确属不同客户，请核对名称是否写错。
+                </div>
+              </div>
+            ),
+            okText: '知道了',
+          });
+          setSubmitting(false);
+          submittingRef.current = false;
+          return;
+        }
+
+        if (lib.failures.length > 0) {
+          const f = lib.failures[0];
+          Modal.error({
+            title: '无法校验客户是否已存在',
+            content: (
+              <div style={{ lineHeight: 1.8 }}>
+                <div>
+                  字段「{f.label}」的客户档案库判重没有完成（{f.reason}）。
+                </div>
+                <div style={{ marginTop: 6 }}>
+                  为避免录入重复客户，本次提交已阻止。请稍后重试，或联系表单配置者检查判重接口。
+                </div>
+              </div>
+            ),
+            okText: '知道了',
+          });
+          setSubmitting(false);
+          submittingRef.current = false;
+          return;
+        }
+      } catch (e) {
+        toast(`客户档案库判重出错：${(e as Error)?.message ?? String(e)}`, 'error');
+        setSubmitting(false);
+        submittingRef.current = false;
+        return;
+      }
+
       // ★ 传入最新条件状态：隐藏字段的值在提交前被过滤（P1-3），不入库
       const r = await submitForm(config, mainValues, subValues, cond);
       if (r.success) {
@@ -968,43 +1106,58 @@ export function FormRenderer({ config, onBackToConfig, preview, metaStale, onRel
         </div>
       )}
 
-      {/* 主表 */}
-      <div className="section-card">
-        <SectionHead title={config.mainTable.sectionName || config.mainTable.tableName || '主表信息'} />
-        <div className="sec-body">
-          <MainForm
-            config={config}
-            values={mainValues}
-            onChange={handleMainChange}
-            cond={cond}
-            errors={submitErrors}
-            uniqueState={mainUnique}
-            onFieldBlur={handleMainBlur}
-            preview={preview}
-            formScope={formScope || undefined}
+      {/*
+        ★ 客户档案录入的「表单级接口注册表」在此注入（Context）。
+        未配置 customerApis 时 apis 为 undefined → Provider 内部回落空表 →
+        所有字段的 customerLookup 判定为「接口不可用」，**行为与今日完全一致**
+        （因为没开该功能的字段根本不会走到那个分支）。
+        用 Context 而不是 prop 透传：MainForm / SubForm / SubFormTable 三层
+        都不需要知道这件事（理由见 CustomerLookupContext.tsx 顶部注释）。
+        Provider 只提供上下文、不产生任何 DOM，因此不改变既有布局层级。
+      */}
+      <CustomerLookupProvider apis={apis}>
+        {/* 主表 */}
+        <div className="section-card">
+          <SectionHead
+            title={config.mainTable.sectionName || config.mainTable.tableName || '主表信息'}
           />
-        </div>
-      </div>
-
-      {/* 子表 */}
-      {config.subTables.map((sub, i) => (
-        <div className="section-card" key={sub.tableId}>
-          <SectionHead title={sub.sectionName || sub.tableName || `子表${i + 1}`} />
           <div className="sec-body">
-            <SubForm
-              sub={sub}
-              rows={subValues[sub.tableId] ?? [{}]}
-              onChange={subChangeHandlers[sub.tableId] ?? ((rows) => handleSubChange(sub.tableId, rows))}
+            <MainForm
+              config={config}
+              values={mainValues}
+              onChange={handleMainChange}
               cond={cond}
               errors={submitErrors}
-              uniqueState={subUnique[sub.tableId]}
-              onFieldBlur={handleSubBlur(sub.tableId)}
+              uniqueState={mainUnique}
+              onFieldBlur={handleMainBlur}
               preview={preview}
               formScope={formScope || undefined}
             />
           </div>
         </div>
-      ))}
+
+        {/* 子表 */}
+        {config.subTables.map((sub, i) => (
+          <div className="section-card" key={sub.tableId}>
+            <SectionHead title={sub.sectionName || sub.tableName || `子表${i + 1}`} />
+            <div className="sec-body">
+              <SubForm
+                sub={sub}
+                rows={subValues[sub.tableId] ?? [{}]}
+                onChange={
+                  subChangeHandlers[sub.tableId] ?? ((rows) => handleSubChange(sub.tableId, rows))
+                }
+                cond={cond}
+                errors={submitErrors}
+                uniqueState={subUnique[sub.tableId]}
+                onFieldBlur={handleSubBlur(sub.tableId)}
+                preview={preview}
+                formScope={formScope || undefined}
+              />
+            </div>
+          </div>
+        ))}
+      </CustomerLookupProvider>
 
       {/* 草稿状态条：用户填过内容后出现，说明「当前内容不会进数据表」并提供手动保存 */}
       {!preview && draftAvailable && draftSavedAt && (

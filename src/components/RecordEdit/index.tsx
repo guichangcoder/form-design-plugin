@@ -1,6 +1,6 @@
 import { useCallback, useState } from 'react';
 import { IconPlus, IconList } from '@douyinfe/semi-icons';
-import { FormPluginConfig } from '../../types';
+import { CustomerApiConfig, FormPluginConfig } from '../../types';
 import { FormRenderer } from '../FormRenderer';
 import { RecordList } from './RecordList';
 import { RecordDetail } from './RecordDetail';
@@ -21,6 +21,18 @@ import { RecordDetail } from './RecordDetail';
 
 interface Props {
   config: FormPluginConfig;
+  /**
+   * ★ **表单级「客户档案录入接口」注册表**（2026-12-07 缺陷修复）。
+   *
+   * 🔴 为什么必须显式传：它属 `PluginData`（整份配置）顶层，**不在 `config` 里**。
+   *   `FormRenderer` 若只读 `config.customerApis` 会恒为 undefined →
+   *   填写态所有客户名称字段报「尚未配置任何外部接口」，
+   *   而配置者明明在「05 客户档案录入接口」填好了地址并保存成功。
+   *
+   * 🔴 必须**逐层透传**：本组件里有两处 `<FormRenderer>`（「未启用可编辑」直通分支
+   *   与「新建」页签），**漏任何一处该路径就失效**。
+   */
+  customerApis?: CustomerApiConfig[];
   onBackToConfig?: () => void;
   metaStale?: boolean;
   onReloadMeta?: () => void;
@@ -31,6 +43,7 @@ type Tab = 'create' | 'mine';
 
 export function RecordEditShell({
   config,
+  customerApis,
   onBackToConfig,
   metaStale,
   onReloadMeta,
@@ -102,6 +115,7 @@ export function RecordEditShell({
     return (
       <FormRenderer
         config={config}
+        customerApis={customerApis}
         onBackToConfig={onBackToConfig}
         metaStale={metaStale}
         onReloadMeta={onReloadMeta}
@@ -155,6 +169,7 @@ export function RecordEditShell({
       {tab === 'create' && (
         <FormRenderer
           config={config}
+          customerApis={customerApis}
           onBackToConfig={onBackToConfig}
           metaStale={metaStale}
           onReloadMeta={onReloadMeta}

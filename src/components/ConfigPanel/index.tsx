@@ -1,11 +1,12 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { FormPluginConfig, CONFIG_VERSION, genId, FieldConfig } from '../../types';
+import { FormPluginConfig, CONFIG_VERSION, genId, FieldConfig, CustomerApiConfig } from '../../types';
 import { useTableMeta } from '../../hooks/useTableMeta';
 import { useFieldMeta } from '../../hooks/useFieldMeta';
 import { getLinkTargetTableId, metaToFieldConfig } from '../../services/baseService';
 import { Input, TextArea, Select, Button, Typography } from '@douyinfe/semi-ui';
 import { IconPlus } from '@douyinfe/semi-icons';
 import { FieldConfigList } from './FieldConfigList';
+import { CustomerApiEditor } from './CustomerApiEditor';
 import { SubTableConfig } from './SubTableConfig';
 import { RuleEditor } from './RuleEditor';
 import { RecordEditConfigPanel } from './RecordEditConfigPanel';
@@ -19,6 +20,16 @@ import { contentFingerprint } from '../../utils/stableJson';
 
 interface Props {
   initialConfig: FormPluginConfig | null;
+  /**
+   * ★ 表单级「客户档案录入接口」注册表（`PluginData.customerApis`，2026-12-07 新增）。
+   *
+   * 🔴 `initialConfig` 只承载**一份表单**，而注册表是**整份配置的顶层**成员，
+   *   两者不在同一层，因此必须由父级单独传进来。不传 → 面板「05」区恒为空，
+   *   且保存时会把已存注册表抹掉（详见组件内 useState 初始化处的长注释）。
+   *
+   * 缺省不传时行为与加入本 prop 之前一致（回退到 `initialConfig.customerApis`）。
+   */
+  initialCustomerApis?: CustomerApiConfig[];
   onSave: (config: FormPluginConfig) => void;
   onCancel: () => void;
   /** 应用模式：显示数据源（多维表格）选择器 */
@@ -91,11 +102,24 @@ function SectionHead({ num, title, desc }: { num: string; title: string; desc?: 
   );
 }
 
-export function ConfigPanel({ initialConfig, onSave, onCancel, appMode, baseToken, onBaseChange, onDraftChange, headerExtra }: Props) {
+export function ConfigPanel({ initialConfig, initialCustomerApis, onSave, onCancel, appMode, baseToken, onBaseChange, onDraftChange, headerExtra }: Props) {
   const { tables } = useTableMeta();
-  const [draft, setDraft] = useState<FormPluginConfig>(() =>
-    initialConfig && initialConfig.mainTable ? initialConfig : defaultConfig()
-  );
+  const [draft, setDraft] = useState<FormPluginConfig>(() => {
+    const base = initialConfig && initialConfig.mainTable ? initialConfig : defaultConfig();
+    /**
+     * 🔴🔴 表单级「客户档案录入接口」注册表必须随草稿一起初始化（2026-12-07 缺陷修复）。
+     *
+     * 该注册表在数据模型上属**整份配置的顶层**（`PluginData.customerApis`），
+     * 而 `initialConfig` 传进来的只是其中**一份表单**（`FormPluginConfig`）。
+     * 原实现只 `useState(() => initialConfig)` → 草稿里的 `customerApis` 恒为 undefined
+     * → 面板「05 客户档案录入接口」总是空白（看起来"没保存"）；
+     * → 而且保存时 `form.customerApis` 也是空的，等于把已存注册表**反向抹掉**。
+     * 由父级显式传入（`initialCustomerApis`）才是这份环境信息的正确来源。
+     */
+    return initialCustomerApis
+      ? { ...base, customerApis: initialCustomerApis }
+      : { ...base, customerApis: base.customerApis };
+  });
   const { fields: mainFields } = useFieldMeta(draft.mainTable.tableId || undefined);
 
   /**
@@ -116,23 +140,38 @@ export function ConfigPanel({ initialConfig, onSave, onCancel, appMode, baseToke
   const adoptedKeyRef = useRef<string | null>(null);
   const draftRef = useRef<FormPluginConfig>(draft);
   draftRef.current = draft;
+  /**
+   * ★ 「外部配置」的完整内容指纹 = 表单内容 + 接口注册表内容（2026-12-07）。
+   * 🔴 必须把 `initialCustomerApis` 一并纳入：注册表与表单在数据模型上分属两层，
+   *   只盯 `initialConfig` 会漏掉「别人改了接口注册表」这一种外部变化。
+   */
+  const externalKey = useMemo(
+    () =>
+      `${contentFingerprint(initialConfig ?? null)}#apis:${contentFingerprint(initialCustomerApis ?? null)}`,
+    [initialConfig, initialCustomerApis]
+  );
   // 首次挂载即记录当前指纹：避免挂载后立刻把自己覆盖一遍
   if (adoptedKeyRef.current === null) {
-    adoptedKeyRef.current = contentFingerprint(initialConfig ?? null);
+    adoptedKeyRef.current = externalKey;
   }
   useEffect(() => {
-    const incomingKey = contentFingerprint(initialConfig ?? null);
+    const incomingKey = externalKey;
     const should = shouldAdoptIncoming(incomingKey, adoptedKeyRef.current, false);
     if (!should) return;
     if (initialConfig && initialConfig.mainTable) {
       console.log('[ConfigPanel] 检测到外部配置内容变化，同步草稿', incomingKey.length);
-      setDraft(initialConfig);
+      /**
+       * 🔴 采纳时必须带上注册表：只 `setDraft(initialConfig)` 会让草稿的 `customerApis`
+       *   恒为 undefined（`initialConfig` 是单份表单，本就不含该字段）→
+       *   保存时反向抹掉已存注册表（与 useState 初始化处同一个缺陷的第二次入口）。
+       */
+      setDraft({ ...initialConfig, customerApis: initialCustomerApis });
       adoptedKeyRef.current = incomingKey;
     } else {
       // 外部变成 null（例如切换数据源清空配置）：也要记下指纹，否则下次同样内容会再判一次
       adoptedKeyRef.current = incomingKey;
     }
-  }, [initialConfig]);
+  }, [externalKey, initialConfig, initialCustomerApis]);
 
   // 应用模式必须显式选择数据源后才能继续配置（P0-1：不混用默认 base）
   const needBase = !!appMode && canListBases();
@@ -425,6 +464,7 @@ export function ConfigPanel({ initialConfig, onSave, onCancel, appMode, baseToke
               onChange={(f) => setDraft((d) => ({ ...d, mainTable: { ...d.mainTable, fields: f } }))}
               currentTableId={draft.mainTable.tableId}
               otherBlocks={refBlocks}
+              customerApis={draft.customerApis ?? []}
             />
           </div>
         </div>
@@ -442,6 +482,7 @@ export function ConfigPanel({ initialConfig, onSave, onCancel, appMode, baseToke
             tables={tables}
             mainTableId={draft.mainTable.tableId}
             otherBlocks={refBlocks}
+            customerApis={draft.customerApis ?? []}
             onChange={(s) =>
                 setDraft((d) => ({
                   ...d,
@@ -488,10 +529,25 @@ export function ConfigPanel({ initialConfig, onSave, onCancel, appMode, baseToke
         </div>
       </div>
 
-      {/* 05 记录查看与修改（提交后可编辑） */}
+      {/* 05 客户档案录入接口（表单级注册表） */}
       <div className="section-card">
         <SectionHead
           num="05"
+          title="客户档案录入接口"
+          desc="可选 · 企业库查询接口（自建代理），供文本字段防脏数据录入"
+        />
+        <div className="sec-body">
+          <CustomerApiEditor
+            value={draft.customerApis ?? []}
+            onChange={(next) => setDraft((d) => ({ ...d, customerApis: next }))}
+          />
+        </div>
+      </div>
+
+      {/* 06 记录查看与修改（提交后可编辑） */}
+      <div className="section-card">
+        <SectionHead
+          num="06"
           title="记录查看与修改"
           desc="可选 · 提交后在插件里查看 / 修改自己的记录"
         />

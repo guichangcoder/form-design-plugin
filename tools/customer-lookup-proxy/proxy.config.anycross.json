@@ -1,0 +1,12 @@
+{
+  "_说明": "★ Anycross 中转模式配置（2026-07-12）。此文件用于本地联调：让本代理替浏览器去请求飞书集成平台回调地址，并补上 CORS 头。生产环境若已在集成平台补齐响应头，可直接让插件直连 Anycross，删掉本文件即可回到默认的天眼查官方上游。",
+  "port": 8899,
+  "upstream": "https://open.feishu.cn/anycross/trigger/callback/MGE0NzIyNGZjYzk2NDI1YjhlMTk2NGI0MDY1OTI4ZTVh",
+  "upstreamKeywordParam": "CustomerName",
+  "injectUpstreamAuth": false,
+  "keywordAliases": ["CustomerName", "word", "keyword", "companyName", "name"],
+  "mock": false,
+  "_注意1": "injectUpstreamAuth 必须为 false —— Anycross 由集成平台托管密钥，多带 Authorization 反而可能让工作流误判。",
+  "_注意2": "插件侧「接口地址」填 http://localhost:8899/api/company（不变），关键字参数名填 CustomerName。",
+  "_注意3": "上方 upstream 里的回调 ID 若在集成平台重建工作流会变化，届时需同步更新这里。"
+}

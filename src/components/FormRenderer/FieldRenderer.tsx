@@ -19,8 +19,10 @@ import { PersonSelector, BitableUser } from './PersonSelector';
 import { LinkSelector } from './LinkSelector';
 import { RefOptionSelect } from './RefOptionSelect';
 import { FormRefSelect } from './FormRefSelect';
+import { CustomerLookupInput } from './CustomerLookupInput';
 import { fuzzyOptionFilter } from './fuzzyOptionFilter';
 import { hasOptionRef, resolveRefSelectVariant } from '../../utils/optionRef';
+import { hasCustomerLookup } from '../../utils/customerLookup';
 import { FormScope, resolveFormRefSelectVariant, resolveOptionMode } from '../../utils/formFieldRef';
 import { buildStaticOptionList } from '../../utils/optionValue';
 import { FormValues } from '../../types';
@@ -250,6 +252,38 @@ export function FieldRenderer({
           disabled={disabled}
           multiple={formVariant === 'multiple'}
           scope={formScope ?? null}
+        />
+      );
+    }
+
+    /**
+     * ★ 客户档案录入（customerLookup）也必须在 `switch (field.fieldType)` **之前**分流。
+     *
+     * 同一根因（fieldType 是运行时可重取的元数据，持久化层会剥离它，
+     * hydrate 补不回时即为 undefined）→ 旧代码会落进 switch 的 `default:`
+     * 渲染成**普通文本框**，于是「已配置的规范客户名查询」在界面上静默消失。
+     *
+     * 判定交给纯函数 `hasCustomerLookup`（只看配置是否开启），**不依赖 fieldType**；
+     * 顺序放在 refVariant / formVariant 之后：客户档案录入只对文本字段开放，
+     * 与选择类字段的引用通道天然互斥，不会互相抢占。
+     */
+    if (hasCustomerLookup(field)) {
+      return (
+        <CustomerLookupInput
+          field={field}
+          value={value}
+          onChange={onChange}
+          disabled={disabled}
+          onBlur={onBlur}
+          preview={preview}
+          compact={compact}
+          /**
+           * ★ 关键字的**公式引用**要读「当前区块（主表 / 本子表行）」的值。
+           * 直接把 `formValues` 透传：它在三处调用方都已就位
+           * （MainForm 传 values / SubForm 与 SubFormTable 传 row），
+           * 且**必须是「本行」** —— 子表 N 行共享一份表单级快照会读到别行的值。
+           */
+          formValues={formValues}
         />
       );
     }

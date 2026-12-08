@@ -4193,6 +4193,14 @@ async function run() {
     const { resolveRefSelectVariant, hasOptionRef: hasRef32 } = await import('../src/utils/optionRef.ts');
     const { canConfigOptionRef, canConfigFormRef, isSelectFieldType, hasAnyAdvancedEntry } =
       await import('../src/utils/configEntry.ts');
+    // ★ 同源辅助：测试必须用与渲染侧**同一条**判定链路推导入参。
+    const {
+      advancedEntryOptionsFor,
+      canConfigCustomerLookup,
+      canUniqueCheckType,
+      isTextFieldType,
+      isUserFieldType,
+    } = await import('../src/utils/configEntry.ts');
 
     const refConds32 = [
       { sourceFieldId: 'prov', sourceFieldType: FieldType.SingleSelect, valueSource: 'static', staticValue: '浙江' },
@@ -4253,13 +4261,50 @@ async function run() {
 
     // 高级配置区整块守门：类型缺失 + 已配 optionRef 时必须为真（否则整块消失）
     check('F32 ★ 高级配置区整块守门：类型缺失 + 已配 optionRef → 渲染（此前会整块消失）',
-      hasAnyAdvancedEntry(fCfg32(undefined), { uniqueCheckable: false, dateField: false, userField: false }) === true, null);
-    check('F32 高级配置区整块守门：普通文本空字段 → 不渲染（零破坏）',
-      hasAnyAdvancedEntry({ fieldId: 'x', fieldType: FieldType.Text }, { uniqueCheckable: false, dateField: false, userField: false }) === false, null);
-    check('F32 高级配置区整块守门：唯一性/日期/人员任一可用即渲染（原有行为不变）',
-      hasAnyAdvancedEntry({ fieldId: 'x', fieldType: FieldType.Text }, { uniqueCheckable: true, dateField: false, userField: false }) === true &&
-        hasAnyAdvancedEntry({ fieldId: 'y', fieldType: FieldType.DateTime }, { uniqueCheckable: false, dateField: true, userField: false }) === true &&
-        hasAnyAdvancedEntry({ fieldId: 'z', fieldType: FieldType.User }, { uniqueCheckable: false, dateField: false, userField: true }) === true, null);
+      hasAnyAdvancedEntry(fCfg32(undefined), advancedEntryOptionsFor(undefined)) === true, null);
+    // ★ 同源断言：整块守门的入参必须由 `advancedEntryOptionsFor` 推导，
+    //   不得手写常量 —— 手写会构造「线上不可达状态」而使断言失去意义。
+    check('F32 ★ 整块守门入参同源：advancedEntryOptionsFor(Text) 唯一性为真（UNIQUE_CHECKABLE_TYPES 含 Text）',
+      advancedEntryOptionsFor(FieldType.Text).uniqueCheckable === true &&
+        canUniqueCheckType(FieldType.Text) === true, { opts: advancedEntryOptionsFor(FieldType.Text) });
+    check('F32 ★ 普通文本字段 → 渲染高级配置区（唯一性校验入口本就在其中，这是**线上真实行为**）',
+      hasAnyAdvancedEntry({ fieldId: 'x', fieldType: FieldType.Text }, advancedEntryOptionsFor(FieldType.Text)) === true, null);
+    // ★ 反向：**不可配置任何高级项**的字段类型必须整块不渲染。
+    //   选 Checkbox：既非唯一性可校验类型、非日期、非人员、
+    //   且未配任何引用配置 → 三个子判据全假 → 才是真正的「零破坏」判据。
+    check('F32 零破坏：无任何高级入口的字段类型（复选框）→ 整块不渲染',
+      canUniqueCheckType(FieldType.Checkbox) === false &&
+        advancedEntryOptionsFor(FieldType.Checkbox).dateField === false &&
+        advancedEntryOptionsFor(FieldType.Checkbox).userField === false &&
+        hasAnyAdvancedEntry({ fieldId: 'x', fieldType: FieldType.Checkbox }, advancedEntryOptionsFor(FieldType.Checkbox)) === false, null);
+    check('F32 零破坏：类型缺失且未配任何引用 → 整块不渲染（不无端放开）',
+      hasAnyAdvancedEntry({ fieldId: 'x', fieldType: undefined }, advancedEntryOptionsFor(undefined)) === false, null);
+    check('F32 整块守门：唯一性/日期/人员任一可用即渲染（原有行为不变）',
+      hasAnyAdvancedEntry({ fieldId: 'x', fieldType: FieldType.Text }, advancedEntryOptionsFor(FieldType.Text)) === true &&
+        hasAnyAdvancedEntry({ fieldId: 'y', fieldType: FieldType.DateTime }, advancedEntryOptionsFor(FieldType.DateTime)) === true &&
+        hasAnyAdvancedEntry({ fieldId: 'z', fieldType: FieldType.User }, advancedEntryOptionsFor(FieldType.User)) === true, null);
+
+    // ---------- 2a) ★ 客户档案录入入口守门（2026-12-03 新增能力） ----------
+    check('F32 客户档案录入：类型=文本 → 出现入口（新能力，文本字段专属）',
+      canConfigCustomerLookup({ fieldId: 'x', fieldType: FieldType.Text }) === true, null);
+    check('F32 ★ 客户档案录入：类型缺失但已配 customerLookup(enabled) → 入口必须保留（同 optionRef 兜底哲学）',
+      canConfigCustomerLookup({ fieldId: 'x', fieldType: undefined, customerLookup: { enabled: true } }) === true, null);
+    check('F32 客户档案录入：类型缺失且未配 → 不出现入口（不无端放开）',
+      canConfigCustomerLookup({ fieldId: 'x', fieldType: undefined }) === false, null);
+    check('F32 客户档案录入：类型=单选 → 不出现入口（只对文本开放，避免与选项类入口混淆）',
+      canConfigCustomerLookup({ fieldId: 'x', fieldType: FieldType.SingleSelect }) === false, null);
+    check('F32 客户档案录入：enabled=false 不算已配（与 hasOptionRef「配置完整才算数」同口径）',
+      canConfigCustomerLookup({ fieldId: 'x', fieldType: undefined, customerLookup: { enabled: false } }) === false, null);
+    check('F32 isTextFieldType 只认 Text（零破坏：其它类型不受影响）',
+      isTextFieldType(FieldType.Text) && !isTextFieldType(FieldType.SingleSelect) &&
+        !isTextFieldType(FieldType.Checkbox) && !isTextFieldType(undefined), null);
+    // ★ 唯一性校验保留（用户明确要求「保留唯一性校验功能」）：
+    //   文本字段开启客户档案录入后，唯一性入口必须仍在（二者可同时开启）。
+    check('F32 ★ 客户档案录入与唯一性校验并存：文本字段两者入口都在（不互相取代）',
+      canConfigCustomerLookup({ fieldId: 'x', fieldType: FieldType.Text }) === true &&
+        canUniqueCheckType(FieldType.Text) === true, null);
+    check('F32 isUserFieldType 只认 User（零破坏）',
+      isUserFieldType(FieldType.User) && !isUserFieldType(FieldType.Text) && !isUserFieldType(undefined), null);
 
     // ---------- 3) 端到端真实渲染：类型缺失时必须渲染出引用选项下拉 ----------
     // 纯函数对了不等于渲染对了（分流点写到 switch 之后就会失效），必须真渲染一次。
@@ -4428,13 +4473,35 @@ async function run() {
       const fcl32 = read32('../src/components/ConfigPanel/FieldConfigList.tsx');
       check('F32 结构：配置入口统一走 configEntry 纯函数（不再用 isSelectField(f.fieldType) 当唯一判据）',
         /canConfigOptionRef\(f\)/.test(fcl32) && !/isSelectField\(f\.fieldType\)/.test(fcl32), null);
-      check('F32 结构：高级配置区整块守门也走纯函数（否则类型缺失时整块消失）',
-        /canConfigOptionRef\(f\)[\s\S]{0,200}?canConfigFormRef\(f\)/.test(fcl32), null);
+      // ★ 2026-12-03 收敛：整块守门**不再手写内联表达式**，而是调用纯函数
+      //   （此前 FieldConfigList 内联 `canUniqueCheck(..) || isDateField(..) || ...`，
+      //    与 configEntry.hasAnyAdvancedEntry 各判一套 → 新增入口只改一处就整块消失）。
+      check('F32 ★ 结构：高级配置区整块守门调用 hasAnyAdvancedEntry 纯函数（单一实现，防两处漂移）',
+        /hasAnyAdvancedEntry\(f,\s*advancedEntryOptionsFor\(f\.fieldType\)\)/.test(fcl32), null);
+      check('F32 ★ 结构：整块守门入参由 advancedEntryOptionsFor 推导（与回归测试同源）',
+        /advancedEntryOptionsFor/.test(fcl32), null);
+      // 反向：把三个类型级判定再内联回父容器守门即视为漂移（用「长串 || 链」识别）
+      check('F32 ★ 结构：父容器不再手写「唯一性/日期/引用/客户档案/人员」长串或链（回归漂移即报红）',
+        !/canUniqueCheck\(f\.fieldType\)\s*\|\|\s*isDateField\(f\.fieldType\)/.test(fcl32), null);
+      // 本地重复定义必须消除（三处函数名只能来自 configEntry 的 import 别名）
+      check('F32 ★ 结构：FieldConfigList 不再重复定义 canUniqueCheck / isDateField / isUserField 本地函数',
+        !/function\s+canUniqueCheck\s*\(/.test(fcl32) &&
+          !/function\s+isDateField\s*\(/.test(fcl32) &&
+          !/function\s+isUserField\s*\(/.test(fcl32), null);
+
       const ce32 = read32('../src/utils/configEntry.ts');
       check('F32 结构：configEntry 的入口判定包含 hasOptionRef 兜底（类型缺失也能保留入口）',
         /isSelectFieldType\(f\?\.fieldType\)\s*\|\|\s*hasOptionRef\(f\)/.test(ce32), null);
       check('F32 结构：configEntry 的「表单取值」入口包含 hasFormRef 兜底',
         /isSelectFieldType\(f\?\.fieldType\)\s*\|\|\s*hasFormRef\(f\)/.test(ce32), null);
+      check('F32 ★ 结构：configEntry 的「客户档案录入」入口包含 hasCustomerLookup 兜底（文本字段专属）',
+        /isTextFieldType\(f\?\.fieldType\)\s*\|\|\s*hasCustomerLookup\(f\)/.test(ce32), null);
+      check('F32 ★ 结构：hasAnyAdvancedEntry 把 canConfigCustomerLookup 计入（否则整块不渲染 → 入口看不见）',
+        /canConfigFormRef\(f\)\s*\|\|\s*canConfigCustomerLookup\(f\)/.test(ce32), null);
+      check('F32 ★ 结构：advancedEntryOptionsFor 由三个类型级判定统一推导（唯一入参来源）',
+        /uniqueCheckable:\s*canUniqueCheckType\(t\)/.test(ce32) &&
+          /dateField:\s*isDateFieldType\(t\)/.test(ce32) &&
+          /userField:\s*isUserFieldType\(t\)/.test(ce32), null);
       const or32 = read32('../src/utils/optionRef.ts');
       check('F32 结构：resolveRefSelectVariant 以 hasOptionRef 为前置守门',
         /if \(!hasOptionRef\(field\)\) return null;/.test(or32), null);
@@ -7466,10 +7533,19 @@ async function run() {
       check('F47 ★★★ 自校验/超限失败不被「降级到 localStorage」吞掉',
         /isDeclaredFailure\(e\)\)\s*throw e/.test(cs47), null);
       check('F47 ★★★ ConfigPanel 采纳判定用内容指纹（不是只管结构的 draftMountKey）',
-        // 顺序是「先算内容指纹，再交给 shouldAdoptIncoming 判定」
-        /const incomingKey = contentFingerprint\(initialConfig[\s\S]{0,200}?shouldAdoptIncoming\(incomingKey/.test(cp47) &&
-        // 采纳分支必须真的 setDraft，否则判定对了也不生效
-        /if \(!should\) return;[\s\S]{0,300}?setDraft\(initialConfig\)/.test(cp47), null);
+        /**
+         * 🔴 2026-12-07 更新：指纹从「只含表单内容」扩展为「表单内容 + 接口注册表内容」，
+         *   实现上先算进 `externalKey` 再交给判定，因此原文案里紧邻的两个表达式不再相邻。
+         *   ⚠️ 这不是「放宽断言」，而是让它对准**新的**（更强的）真实形态：
+         *     旧约束「contentFingerprint(initialConfig) 紧跟 shouldAdoptIncoming」只证明了
+         *     「表单内容参与指纹」；新形态还必须证明**接口注册表也参与**。
+         */
+        // ① 指纹必须由 contentFingerprint 算（不是 draftMountKey），且**两项内容都纳入**
+        /contentFingerprint\(initialConfig[\s\S]{0,400}?contentFingerprint\(initialCustomerApis/.test(cp47) &&
+        // ② 交给 shouldAdoptIncoming 判定（用调用形态，裸词在 import 行就已匹配）
+        /shouldAdoptIncoming\(incomingKey/.test(cp47) &&
+        // ③ 采纳分支必须真的 setDraft，否则判定对了也不生效；且必须带上注册表
+        /if \(!should\) return;[\s\S]{0,700}?setDraft\(\{\s*\.\.\.initialConfig,\s*customerApis:\s*initialCustomerApis\s*\}\)/.test(cp47), null);
       check('F47 ★★★ ConfigPanel 的 key 仍用 draftMountKey（改文案不重挂载、输入框不失焦）',
         /draftMountKey\(/.test(strip47(fs47.readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8'))), null);
       check('F47 ★★ defaultConfig 的 id 不再每次 genId（否则保存变成追加新表单）',
@@ -8899,6 +8975,2933 @@ async function run() {
       /m\.type\s*===\s*FieldType\.User/.test(editorSrc53), null);
     check('F53 ★★★ 配置端如实说明「名册表要对填写者可读」这一前提',
       /对\*\*填写者\*\*可读/.test(editorSrc53), null);
+  }
+
+  /**
+   * F54 —— 客户档案录入（customerLookup）+ 天眼查类外部企业库模糊查询（2026-12-03）
+   *
+   * 需求原文：
+   *   「文本字段可能是客户档案录入，但对于客户档案录入的字段，需要后台可配置天眼查接口，
+   *     当用户录入时，模糊查询天眼查规范的客户公司名称，由用户选择确定后录入，
+   *     以防止脏数据入库。**保留唯一性校验功能**。」
+   *
+   * 架构结论（不可绕过）：
+   *   飞书插件是纯前端 iframe、无后端；天眼查需密钥且未开放 CORS → 浏览器直连必失败。
+   *   唯一可行链路：插件 → **配置者自建代理**（持密钥 + 配 CORS）→ 企业库。
+   *   因此「接口地址」做成后台可配置项，代理由用户自备。
+   *
+   * 🔴 本组测试的两类重点（不是「有没有这段代码」）：
+   *   ① **真实调用纯函数**断言运行时产出：URL 拼装、路径取数、候选去重裁剪、
+   *      错误分类、防脏数据判定（这是「防止脏数据入库」的唯一技术保证）；
+   *   ② **真实调用请求层**（注入 mock fetch）断言成功/失败/取消/缓存/超时，
+   *      特别是「失败绝不伪装成空结果」（本项目在引用选项上踩过的坑）。
+   */
+  {
+    log('\n--- F54 客户档案录入（外部企业库模糊查询）+ 防脏数据 ---');
+    const fsp54 = await import('node:fs/promises');
+
+    // ---------- ① hasCustomerLookup / resolveCustomerApi：接口解析 ----------
+    const { hasCustomerLookup, resolveCustomerApi, validateCustomerApi, listApiOptions } =
+      await import('../src/utils/customerLookup.ts');
+    check('F54 ★★★ 未配置 / enabled=false 时不走客户档案通道（否则普通文本字段被劫持）',
+      hasCustomerLookup({}) === false &&
+        hasCustomerLookup({ customerLookup: undefined }) === false &&
+        hasCustomerLookup({ customerLookup: { enabled: false } }) === false &&
+        hasCustomerLookup(null) === false, null);
+    check('F54 ★★★ enabled=true 即为配置完整（apiId 可留空回落第一个接口，不存在半配状态）',
+      hasCustomerLookup({ customerLookup: { enabled: true } }) === true &&
+        hasCustomerLookup({ customerLookup: { enabled: true, apiId: '' } }) === true, null);
+
+    const apiA54 = { id: 'api-a', name: 'A 单位企业库', endpoint: 'https://a.test/company' };
+    const apiB54 = { id: 'api-b', name: 'B 单位企业库', endpoint: 'https://b.test/company' };
+    check('F54 ★★★ 注册表为空 → no-apis 且 broken=false（属「没配完」，不是坏了）',
+      (() => {
+        const r = resolveCustomerApi([], '');
+        return r.api === null && r.reason === 'no-apis' && r.broken === false && /联系表单配置者/.test(r.message);
+      })(), null);
+    check('F54 ★★★ apiId 留空 → 回落第一个接口（只有一个接口时无需显式选择）',
+      (() => {
+        const r = resolveCustomerApi([apiA54, apiB54], '');
+        return r.api?.id === 'api-a' && r.reason === 'empty-api-id-fallback' && r.broken === false;
+      })(), null);
+    check('F54 ★★★ apiId 精确命中 → 用指定接口（多接口场景的关键）',
+      (() => {
+        const r = resolveCustomerApi([apiA54, apiB54], 'api-b');
+        return r.api?.id === 'api-b' && r.reason === 'ok' && r.broken === false;
+      })(), null);
+    // 🔴 核心防错：apiId 失配时**绝不回落第一个** —— 否则会把 A 单位的名字查成 B 单位的库
+    check('F54 ★★★★ apiId 失配 → 绝不回落第一个接口（换成别家库查名比「用不了」危险得多）',
+      (() => {
+        const r = resolveCustomerApi([apiA54, apiB54], 'api-deleted');
+        return r.api === null && r.reason === 'api-id-not-found' && r.broken === true;
+      })(), null);
+    check('F54 ★★★ apiId 失配时提示可操作（说明为何不自动换接口）',
+      /不会自动改用其它接口/.test(resolveCustomerApi([apiA54], 'x').message), null);
+    check('F54 ★★ 注册表里的 null / 非对象项被过滤（脏配置不致崩）',
+      (() => {
+        const r = resolveCustomerApi([null, apiA54, undefined], '');
+        return r.api?.id === 'api-a';
+      })(), null);
+    check('F54 ★★ apiId 两端空白被容忍（配置里手填带空格不致失配）',
+      resolveCustomerApi([apiA54], '  api-a  ').api?.id === 'api-a', null);
+
+    check('F54 ★★ endpoint 为空 → error 级问题',
+      validateCustomerApi({ id: 'x', endpoint: '' }).some((i) => i.level === 'error'), null);
+    check('F54 ★★★ 相对地址 → error（会拼到飞书域名下，必错，必须拦在配置期）',
+      validateCustomerApi({ id: 'x', endpoint: '/api/company' }).some((i) => i.level === 'error'), null);
+    check('F54 ★★★ http 非 localhost → warning（混合内容会被浏览器拦）',
+      validateCustomerApi({ id: 'x', endpoint: 'http://a.test/c' }).some(
+        (i) => i.level === 'warning' && /混合内容/.test(i.message)
+      ), null);
+    check('F54 ★★ http://localhost 属本地联调 → 不报混合内容 warning',
+      !validateCustomerApi({ id: 'x', endpoint: 'http://localhost:3000/c' }).some((i) => /混合内容/.test(i.message)),
+      null);
+    check('F54 ★★ 非法 method → error',
+      validateCustomerApi({ id: 'x', endpoint: 'https://a.test/c', method: 'PUT' }).some(
+        (i) => i.level === 'error' && /GET \/ POST/.test(i.message)
+      ), null);
+    check('F54 ★★ 超时越界 → warning（企业库查询不宜过长）',
+      validateCustomerApi({ id: 'x', endpoint: 'https://a.test/c', timeoutMs: 999999 }).some(
+        (i) => i.level === 'warning'
+      ), null);
+
+    check('F54 ★★ listApiOptions 跳过无 id 项（无法被引用，不进候选）',
+      (() => {
+        const opts = listApiOptions([{ name: '无id' }, apiA54]);
+        return opts.length === 1 && opts[0].value === 'api-a';
+      })(), null);
+    check('F54 ★★ listApiOptions 未命名接口给中性兜底（绝不显示空白项）',
+      (() => {
+        const opts = listApiOptions([{ id: 'z' }]);
+        return opts.length === 1 && /未命名接口/.test(opts[0].label);
+      })(), null);
+
+    // ---------- ② buildLookupRequest：URL / method / headers / body 真实产出 ----------
+    const { buildLookupRequest, DEFAULT_KEYWORD_PARAM } = await import('../src/utils/customerLookup.ts');
+    const reqGet54 = buildLookupRequest({ id: 'x', endpoint: 'https://a.test/company' }, '阿里巴巴');
+    check('F54 ★★★ GET 请求把关键字拼进 query（encodeURIComponent 后）',
+      reqGet54.url === 'https://a.test/company?keyword=%E9%98%BF%E9%87%8C%E5%B7%B4%E5%B7%B4', reqGet54.url);
+    check('F54 ★★ GET 不产生 body', reqGet54.body === undefined, reqGet54.body);
+    check('F54 ★★ 缺省 method = GET', reqGet54.method === 'GET', null);
+    check('F54 ★★ 缺省关键字参数名 = keyword（与代理约定一致）',
+      reqGet54.url.includes(`${DEFAULT_KEYWORD_PARAM}=`), null);
+    check('F54 ★★★ 自定义关键字参数名生效（代理约定不同名时不必改代码）',
+      buildLookupRequest({ id: 'x', endpoint: 'https://a.test/c', keywordParam: 'name' }, '阿里').url ===
+        'https://a.test/c?name=%E9%98%BF%E9%87%8C', null);
+    check('F54 ★★★ extraParams 拼进 query（代理要求的固定参数如 key/type）',
+      buildLookupRequest(
+        { id: 'x', endpoint: 'https://a.test/c', extraParams: [{ key: 'type', value: 'company' }] },
+        '阿里'
+      ).url === 'https://a.test/c?keyword=%E9%98%BF%E9%87%8C&type=company', null);
+    check('F54 ★★★ 接口已带 query 时用 & 连接（不产生两个 ?）',
+      buildLookupRequest({ id: 'x', endpoint: 'https://a.test/c?v=2' }, '阿里').url ===
+        'https://a.test/c?v=2&keyword=%E9%98%BF%E9%87%8C', null);
+    check('F54 ★★★ 接口以 ? 结尾时不重复加分隔符（不产生 ?&）',
+      !buildLookupRequest({ id: 'x', endpoint: 'https://a.test/c?' }, '阿里').url.includes('?&'), null);
+    check('F54 ★★★ hash 保留在最后（query 必须拼在 # 之前）',
+      buildLookupRequest({ id: 'x', endpoint: 'https://a.test/c#frag' }, '阿里').url ===
+        'https://a.test/c?keyword=%E9%98%BF%E9%87%8C#frag', null);
+    check('F54 ★★ 空 key 的 extraParams 被忽略（不致产生 =value 的畸形 query）',
+      !buildLookupRequest({ id: 'x', endpoint: 'https://a.test/c', extraParams: [{ key: '', value: 'v' }] }, '阿里').url.includes('=v'),
+      null);
+
+    const reqPost54 = buildLookupRequest({ id: 'x', endpoint: 'https://a.test/c', method: 'POST' }, '阿里');
+    check('F54 ★★★ POST 不往 URL 拼参数（避免代理只读 body 时关键字丢失）',
+      reqPost54.url === 'https://a.test/c', reqPost54.url);
+    check('F54 ★★★ POST body 是 JSON 且含关键字',
+      (() => {
+        const b = JSON.parse(String(reqPost54.body));
+        return b.keyword === '阿里';
+      })(), reqPost54.body);
+    check('F54 ★★★ POST 缺省补 Content-Type: application/json',
+      reqPost54.headers['Content-Type'] === 'application/json', reqPost54.headers);
+    check('F54 ★★★ POST 已配 Content-Type 时不覆盖（尊重配置者的代理约定）',
+      buildLookupRequest(
+        { id: 'x', endpoint: 'https://a.test/c', method: 'POST', headers: [{ key: 'content-type', value: 'text/plain' }] },
+        '阿里'
+      ).headers['content-type'] === 'text/plain', null);
+    check('F54 ★★ POST extraParams 进 body（与 GET 的分工不同）',
+      (() => {
+        const b = JSON.parse(String(buildLookupRequest(
+          { id: 'x', endpoint: 'https://a.test/c', method: 'POST', extraParams: [{ key: 'k', value: 'v' }] }, '阿里'
+        ).body));
+        return b.k === 'v' && b.keyword === '阿里';
+      })(), null);
+    check('F54 ★★★ 请求头里的鉴权 token 原样带上（代理鉴权用）',
+      buildLookupRequest({ id: 'x', endpoint: 'https://a.test/c', headers: [{ key: 'Authorization', value: 'Bearer abc' }] }, '阿里')
+        .headers.Authorization === 'Bearer abc', null);
+    check('F54 ★★ 空 key 的请求头被跳过',
+      !('' in buildLookupRequest({ id: 'x', endpoint: 'https://a.test/c', headers: [{ key: '  ', value: 'v' }] }, '阿里').headers),
+      null);
+    check('F54 ★★ 关键字两端空白被裁剪（不把空格带到代理）',
+      buildLookupRequest({ id: 'x', endpoint: 'https://a.test/c' }, '  阿里  ').url.endsWith('keyword=%E9%98%BF%E9%87%8C'), null);
+    check('F54 ★★ timeoutMs 越界被夹到合法区间（1s~60s）',
+      buildLookupRequest({ id: 'x', endpoint: 'https://a.test/c', timeoutMs: 999999 }, 'a').timeoutMs === 60000 &&
+        buildLookupRequest({ id: 'x', endpoint: 'https://a.test/c', timeoutMs: 1 }, 'a').timeoutMs === 8000, null);
+
+    // ---------- ③ pickByPath：结果路径解析（含数组下标 / [] 写法） ----------
+    const { pickByPath } = await import('../src/utils/customerLookup.ts');
+    const payload54 = { result: { items: [{ name: 'A' }, { name: 'B' }], total: 2 } };
+    check('F54 ★★★ 点号路径取到数组', Array.isArray(pickByPath(payload54, 'result.items')), null);
+    check('F54 ★★ 数组下标（点号写法）', pickByPath(payload54, 'result.items.1.name') === 'B', null);
+    check('F54 ★★ 数组下标（方括号写法，两种写法等价）',
+      pickByPath(payload54, 'result.items[1].name') === 'B', null);
+    check('F54 ★★★ 空路径 → 返回响应根（代理直接返回数组时用得上）',
+      pickByPath(payload54, '') === payload54 && pickByPath([1, 2], null) !== undefined, null);
+    check('F54 ★★ 路径走不到 → undefined（不抛错，调用方无需 try/catch）',
+      pickByPath(payload54, 'a.b.c.d') === undefined, null);
+    check('F54 ★★ 越界下标 → undefined（不返回 undefined 之外的东西）',
+      pickByPath(payload54, 'result.items.99') === undefined, null);
+
+    // ---------- ④ extractCompanyCandidates：去重 / 裁剪 / 空名丢弃 ----------
+    const { extractCompanyCandidates, normalizeCompanyName, MAX_CANDIDATES, countRawItems } =
+      await import('../src/utils/customerLookup.ts');
+    check('F54 ★★★ 按归一化名去重且保序（同一家公司接口返回两条只留第一条）',
+      (() => {
+        const c = extractCompanyCandidates(
+          { result: { items: [{ name: '阿里巴巴（中国）有限公司' }, { name: '阿里巴巴(中国)有限公司' }, { name: '腾讯' }] } },
+          { resultPath: 'result.items' }
+        );
+        return c.length === 2 && c[0].name === '阿里巴巴（中国）有限公司' && c[1].name === '腾讯';
+      })(), null);
+    check('F54 ★★★ 空名 / 纯空白名被丢弃（留着会让用户选中后写入空值）',
+      (() => {
+        const c = extractCompanyCandidates(
+          { items: [{ name: '  ' }, { name: '' }, { name: null }, { name: '真名' }] }, { resultPath: 'items' }
+        );
+        return c.length === 1 && c[0].name === '真名';
+      })(), null);
+    check('F54 ★★★ 数组项是字符串时也支持（代理直接返回 ["公司A"]）',
+      (() => {
+        const c = extractCompanyCandidates({ items: ['公司A', '公司B'] }, { resultPath: 'items' });
+        return c.length === 2 && c[0].name === '公司A';
+      })(), null);
+    check('F54 ★★★ 超过 MAX_CANDIDATES 被截断（避免一次渲染上百项卡死下拉）',
+      (() => {
+        const many = Array.from({ length: MAX_CANDIDATES + 30 }, (_, i) => ({ name: `公司${i}` }));
+        return extractCompanyCandidates({ items: many }, { resultPath: 'items' }).length === MAX_CANDIDATES;
+      })(), null);
+    check('F54 ★★★ 显式 nameField 时不兜底其它键（「我指定了字段却取到别的键」不可接受）',
+      (() => {
+        const c = extractCompanyCandidates(
+          { items: [{ companyName: '兜底名', entName: '指定名' }] }, { resultPath: 'items', nameField: 'entName' }
+        );
+        return c.length === 1 && c[0].name === '指定名';
+      })(), null);
+    check('F54 ★★ 未配 nameField 时按常见键兜底（自建代理常改名）',
+      extractCompanyCandidates({ items: [{ companyName: '兜底名' }] }, { resultPath: 'items' })[0]?.name === '兜底名', null);
+    check('F54 ★★★ 名字包成 { text } / { name } 对象时也能取出',
+      extractCompanyCandidates({ items: [{ name: { text: '嵌套名' } }] }, { resultPath: 'items' })[0]?.name === '嵌套名', null);
+    check('F54 ★★★ 结果路径空 / 定位不到 → 返回空数组（不抛错，由诊断函数说明原因）',
+      extractCompanyCandidates({ result: { items: null } }, { resultPath: 'result.items' }).length === 0 &&
+        extractCompanyCandidates({}, { resultPath: 'result.items' }).length === 0, null);
+
+    // ---------- ④b ★ 单个公司对象（精确查询类接口，2026-12-04 修复） ----------
+    //
+    // 🔴 真实缺陷：天眼查 819（ic/baseinfoV3，企业基本信息）的 `result` 直接是**一个公司对象**，
+    //   没有 items。旧实现只认数组，于是「查询成功、响应里明明有名字」却被判成 0 个候选，
+    //   界面显示「未找到匹配的企业」——这是插件解析假设错，不是接口问题。
+    //   更糟的是 UI 反过来建议「请把路径改为 xxx」，而那里根本没有数组，怎么改都不对。
+    const tianyanchaBaseinfoV3 = {
+      error_code: 0,
+      reason: 'ok',
+      result: {
+        id: 2318455639,
+        name: '北京金堤科技有限公司',
+        creditCode: '9111010831813798XE',
+        regStatus: '存续',
+        legalPersonName: '梁志祥',
+        historyNameList: [],
+      },
+    };
+    check('F54 ★★★★ 单个公司对象也能解析出候选（精确查询类接口不再是「0 个候选」）',
+      (() => {
+        const c = extractCompanyCandidates(tianyanchaBaseinfoV3, { resultPath: 'result' });
+        return c.length === 1 && c[0].name === '北京金堤科技有限公司' && c[0].code === '9111010831813798XE';
+      })(), JSON.stringify(extractCompanyCandidates(tianyanchaBaseinfoV3, { resultPath: 'result' })));
+    check('F54 ★★★★ 单个对象的原始条数记为 1（不是 0 —— 否则「返回 1 条却 0 个候选」自相矛盾）',
+      countRawItems(tianyanchaBaseinfoV3, { resultPath: 'result' }) === 1, null);
+    check('F54 ★★★★ 空路径 + 响应根本身就是公司对象 → 也能解析（代理直出对象）',
+      extractCompanyCandidates(
+        { name: '某公司', creditCode: '91X' }, {}
+      )[0]?.name === '某公司', null);
+    check('F54 ★★★ 空对象**不伪造**空名候选（否则下拉出现空白项、选中写入空值）',
+      extractCompanyCandidates({ result: {} }, { resultPath: 'result' }).length === 0, null);
+    check('F54 ★★★★ 空对象原始条数也必须为 0（否则界面显示「返回 1 条却没解析出名字」→ 误导用户去改字段名）',
+      countRawItems({ result: {} }, { resultPath: 'result' }) === 0, countRawItems({ result: {} }, { resultPath: 'result' }));
+    check('F54 ★★ 数字 / 布尔等标量节点 → 空数组（不崩）',
+      extractCompanyCandidates({ result: 123 }, { resultPath: 'result' }).length === 0 &&
+        extractCompanyCandidates({ result: false }, { resultPath: 'result' }).length === 0, null);
+    check('F54 ★★★ 配了 codeField 时取出信用代码（帮助区分同名近似名）',
+      extractCompanyCandidates({ items: [{ name: 'A', creditCode: '91X' }] }, { resultPath: 'items' })[0]?.code === '91X', null);
+    check('F54 ★★★ 缺省信用代码键**不含 id**（id 是内部编号，展示成信用代码是错的）',
+      extractCompanyCandidates({ items: [{ name: 'A', id: 'internal-1' }] }, { resultPath: 'items' })[0]?.code === undefined, null);
+
+    check('F54 ★★★ 归一化：全角括号 → 半角（同一家公司的常见书写差异）',
+      normalizeCompanyName('阿里巴巴（中国）有限公司') === normalizeCompanyName('阿里巴巴(中国)有限公司'), null);
+    check('F54 ★★★ 归一化：空白全部删除 + 大小写统一',
+      normalizeCompanyName(' Alibaba  Group ') === 'alibabagroup', null);
+    check('F54 ★★★★ 归一化**刻意保留**「有限公司」后缀（删掉会把不同法人判为同名 → 直接放脏数据）',
+      normalizeCompanyName('阿里巴巴（中国）有限公司') !== normalizeCompanyName('阿里巴巴集团控股有限公司'), null);
+    check('F54 ★★ 非字符串归一化为空串（不抛错）',
+      normalizeCompanyName(null) === '' && normalizeCompanyName(123) === '', null);
+    check('F54 ★★ countRawItems 与候选抽取走同一路径（两个数字同源，截断提示才可信）',
+      countRawItems({ items: [1, 2, 3] }, { resultPath: 'items' }) === 3 &&
+        extractCompanyCandidates({ items: [1, 2, 3] }, { resultPath: 'items' }).length === 0, null);
+
+    // ---------- ⑤ findArrayPath：自动探测（配置端「测试连接」给建议路径） ----------
+    const { findArrayPath } = await import('../src/utils/customerLookup.ts');
+    check('F54 ★★★ 自动探测到深层数组路径（配置者不必反复猜路径）',
+      findArrayPath({ error_code: 0, result: { items: [{ name: 'A' }] } }) === 'result.items', null);
+    check('F54 ★★★★ 自动探测**跳过纯标量数组**（如 historyNameList:[]）——否则会建议一个错路径',
+      findArrayPath({
+        error_code: 0,
+        result: { historyNameList: [1, 2], items: [{ name: 'A' }] },
+      }) === 'result.items', null);
+    check('F54 ★★★ 全是标量数组且别无他物 → 不误报路径（返回空串）',
+      findArrayPath({ error_code: 0, result: { historyNameList: [1, 2] } }) === '', null);
+    check('F54 ★★ 根就是数组 → 返回空串（表示「响应根」）',
+      findArrayPath([1, 2]) === '', null);
+    check('F54 ★★ 探不到数组 → 空串（不误报）',
+      findArrayPath({ a: 1, b: 'x' }) === '', null);
+
+    // ---------- ⑥ 错误码：300000 无结果是「成功但没查到」，不是故障 ----------
+    // 🔴 2026-12-03 修正：本组断言原本按「印象中的」错误码写（300003=余额不足…），
+    //   与天眼查 816 官方文档**全线错位**。现已按官方文档逐一校正 —— 见
+    //   `TIANYANCHA_ERROR_CODES`。错位代价不对称：用户看到「余额不足」就去充值，
+    //   实际是「账号过期」，充了也没用，之后再不信插件的任何提示。
+    const {
+      describeApiErrorCode, readApiErrorCode, readApiErrorReason, isApiCodeOk,
+      isNoResultCode, TIANYANCHA_ERROR_CODES, tianyanchaPreset,
+      createCustomerApiDraft, normalizeApiDraft, readAuthCredential, writeAuthCredential,
+    } = await import('../src/utils/customerLookup.ts');
+    check('F54 ★★★★ 300000 标记 noResult=true（不得当故障报红框，否则用户以为系统坏了）',
+      describeApiErrorCode(300000, '').noResult === true, null);
+    check('F54 ★★★★ 除 300000/300012（异步态）外，其余官方错误码一律 noResult=false',
+      [300001, 300002, 300003, 300004, 300005, 300006, 300007, 300008, 300009, 300010, 300011].every(
+        (c) => describeApiErrorCode(c, '').noResult === false
+      ) && describeApiErrorCode(300012, '').noResult === true, null);
+    check('F54 ★★★★ 官方错误码表逐条抄全（0 与 300000~300012 缺一不可）',
+      Object.keys(TIANYANCHA_ERROR_CODES).length === 13 &&
+        TIANYANCHA_ERROR_CODES['300000'] === '经查无结果' &&
+        TIANYANCHA_ERROR_CODES['300006'] === '余额不足' &&
+        TIANYANCHA_ERROR_CODES['300009'] === '账号信息有误' &&
+        TIANYANCHA_ERROR_CODES['300012'] === '报告生成中', Object.keys(TIANYANCHA_ERROR_CODES).length);
+    check('F54 ★★★★ 300002=账号失效 → 明确「不是余额问题，充钱无效」（防用户白充值）',
+      /账号已失效|凭证/.test(describeApiErrorCode(300002, '').title) &&
+        /充钱无效/.test(describeApiErrorCode(300002, '').action), describeApiErrorCode(300002, '').action);
+    check('F54 ★★★★ 300003=账号过期（**不是**余额不足 —— 旧实现在此错位）',
+      /过期/.test(describeApiErrorCode(300003, '').title) &&
+        !/余额/.test(describeApiErrorCode(300003, '').title), describeApiErrorCode(300003, '').title);
+    check('F54 ★★★★ 300006=余额不足、300007=剩余次数不足（两个都会「用不了」，处置不同）',
+      /余额不足/.test(describeApiErrorCode(300006, '').title) &&
+        /充值/.test(describeApiErrorCode(300006, '').action) &&
+        /次数/.test(describeApiErrorCode(300007, '').title) &&
+        /购买|追加/.test(describeApiErrorCode(300007, '').action), null);
+    check('F54 ★★★ 300004=访问频率过快（限流）→ 提示稍等，而非「已达到当日上限」',
+      /频率|限流/.test(describeApiErrorCode(300004, '').title), describeApiErrorCode(300004, '').title);
+    check('F54 ★★★ 300005=无权限访问此api、300008=缺少必要参数、300011=IP 白名单',
+      /没有开通/.test(describeApiErrorCode(300005, '').title) &&
+        /缺少必要参数/.test(describeApiErrorCode(300008, '').title) &&
+        /IP/.test(describeApiErrorCode(300011, '').title), null);
+    check('F54 ★★★ 300008 指出「关键字没送到企业库」并点名参数名差异（word vs keyword）',
+      /word/.test(describeApiErrorCode(300008, '').action) &&
+        /keyword/.test(describeApiErrorCode(300008, '').action), describeApiErrorCode(300008, '').action);
+    check('F54 ★★★ 300010=URL不存在 → 带上 816 官方地址供核对',
+      /open\.api\.tianyancha\.com/.test(describeApiErrorCode(300010, '').action), null);
+    check('F54 ★★★ isNoResultCode 是「算不算空结果」的**单点判定**（describe 复用它，防两处漂移）',
+      isNoResultCode(300000) && isNoResultCode('300000') && isNoResultCode(300012) &&
+        !isNoResultCode(300006) && !isNoResultCode(undefined), null);
+    check('F54 ★★ 未知错误码如实展示码值（便于配置者对照代理日志）',
+      /999999/.test(describeApiErrorCode(999999, '').title), null);
+    check('F54 ★★ 错误原因文案拼进提示（接口返回了什么如实带上）',
+      /账号失效/.test(describeApiErrorCode(300002, '账号失效').action), null);
+    check('F54 ★★★ isApiCodeOk 兼容 0 / "0" / undefined（有的代理直接返回数组不带码）',
+      isApiCodeOk(0) && isApiCodeOk('0') && isApiCodeOk(undefined) && isApiCodeOk(null) &&
+        !isApiCodeOk(300000) && !isApiCodeOk('300002'), null);
+
+    // ---------- ⑥b 天眼查 816 预设与接口草稿工具（2026-12-03 新增） ----------
+    check('F54 ★★★★ 天眼查预设按官方契约给值：关键字 word / 路径 result.items / 名称 name',
+      (() => {
+        const p = tianyanchaPreset();
+        return p.keywordParam === 'keyword' && p.upstreamKeywordParam === 'word' &&
+          p.resultPath === 'result.items' && p.nameField === 'name' && p.codeField === 'creditCode';
+      })(), JSON.stringify(tianyanchaPreset()));
+    check('F54 ★★★★ 天眼查预设的**代理地址留空**（它是环境相关的，预置假地址会让人误存）',
+      tianyanchaPreset().endpoint === '', tianyanchaPreset().endpoint);
+    check('F54 ★★★ 天眼查预设带官方上游地址（供配置者复制到代理配置里）',
+      /open\.api\.tianyancha\.com\/services\/open\/search\/2\.0$/.test(tianyanchaPreset().upstreamEndpoint),
+      tianyanchaPreset().upstreamEndpoint);
+    check('F54 ★★★ 每次调用返回新对象（调用方展开覆盖不会互相污染）',
+      (() => {
+        const a = tianyanchaPreset(); a.name = 'mutated';
+        return tianyanchaPreset().name !== 'mutated';
+      })(), null);
+
+    // ---------- ⑥c Anycross（飞书集成平台）天眼查预设（2026-12-07 新增） ----------
+    // 🔴 本组锁死「用真实回调地址实测出来的」契约。任何一项被改动都会造成
+    //   「接口连得上、但永远查不到 / 永远无法判重」，而界面上看不出原因。
+    const {
+      anycrossTianyanchaPreset, isAnycrossEndpoint, describeAnycrossCorsRisk,
+      ANYCROSS_TIANYANCHA_ENDPOINT, ANYCROSS_KEYWORD_PARAM, ANYCROSS_RESULT_PATH,
+    } = await import('../src/utils/customerLookup.ts');
+    // 本块还要用到这几个：单独取一次并**起别名**，避免与同块前文已声明的同名符号冲突
+    const { judgeDupPayload, isDupContractReady, validateCustomerApi: validateApiAc, classifyLookupError: classifyErrAc } =
+      await import('../src/utils/customerLookup.ts');
+    check('F54ac ★★★★★ Anycross 预设的关键字参数名必须是 CustomerName（填 keyword/word 会静默变「经查无结果」）',
+      ANYCROSS_KEYWORD_PARAM === 'CustomerName' && anycrossTianyanchaPreset().keywordParam === 'CustomerName',
+      anycrossTianyanchaPreset().keywordParam);
+    check('F54ac ★★★★★ Anycross 预设的接口地址是飞书集成平台回调地址（且与常量同源）',
+      (/^https:\/\/open\.feishu\.cn\/anycross\/trigger\/callback\/[A-Za-z0-9=_-]+$/.test(ANYCROSS_TIANYANCHA_ENDPOINT)) &&
+        anycrossTianyanchaPreset().endpoint === ANYCROSS_TIANYANCHA_ENDPOINT,
+      anycrossTianyanchaPreset().endpoint);
+    check('F54ac ★★★★ Anycross 预设**直接填好地址**（与自建代理预设刻意留空相反：平台地址无需用户自找）',
+      anycrossTianyanchaPreset().endpoint.length > 0 && tianyanchaPreset().endpoint === '',
+      { anycross: anycrossTianyanchaPreset().endpoint.slice(0, 60), selfHosted: tianyanchaPreset().endpoint });
+    check('F54ac ★★★★ Anycross 预设声明**不需要鉴权**（密钥在集成平台连接器里，前端不应带 token）',
+      anycrossTianyanchaPreset().needsAuth === false, anycrossTianyanchaPreset().needsAuth);
+    check('F54ac ★★★★ Anycross 预设的结果路径是 result.items（搜索类多候选）',
+      anycrossTianyanchaPreset().resultPath === 'result.items' && ANYCROSS_RESULT_PATH === 'result.items', null);
+    /**
+     * 🔴🔴 2026-12-07 断言**整体反转**：企业搜索预设**不再**自带判重契约。
+     *
+     *   用户原话：「天眼查搜索无法『兼做客户是否已存在判重』。」
+     *   旧断言锁死「该预设必须预置 error_code + falsy 的判重契约」—— 而那份契约的
+     *   语义是「天眼查企业库里搜不到 ⇒ 视为重复」，这本身就是**错的**：
+     *     企业库有没有这家公司 ≠ 我们自己档案库里有没有这个客户。
+     *     每个真实存在的公司都会被判成「已存在」→ 拦住全部新客户。
+     *   ⇒ 现在改为正向锁死「搜索预设没有 dupCheck 键」，防止有人又把它加回来。
+     */
+    check('F54ac ★★★★★ 企业搜索预设**不再自带判重契约**（天眼查搜索无法兼做档案库判重）',
+      anycrossTianyanchaPreset().dupCheck === undefined &&
+        !('dupCheck' in anycrossTianyanchaPreset()), anycrossTianyanchaPreset().dupCheck);
+    check('F54ac ★★★★ 企业搜索预设的其余契约不受影响（撤销判重不改动搜索本身）',
+      anycrossTianyanchaPreset().keywordParam === 'CustomerName' &&
+        anycrossTianyanchaPreset().resultPath === 'result.items' &&
+        anycrossTianyanchaPreset().needsAuth === false, null);
+    check('F54ac ★★★ isAnycrossEndpoint 只认飞书集成平台回调地址（不误伤自建代理/天眼查官方地址）',
+      isAnycrossEndpoint(ANYCROSS_TIANYANCHA_ENDPOINT) === true &&
+        isAnycrossEndpoint('https://open.feishu.cn/anycross/trigger/callback/ABC') === true &&
+        isAnycrossEndpoint('https://your-proxy.example.com/api/company') === false &&
+        isAnycrossEndpoint('http://open.api.tianyancha.com/services/open/search/2.0') === false &&
+        isAnycrossEndpoint('https://open.feishu.cn/open-apis/authen/v1/index') === false &&
+        isAnycrossEndpoint('') === false && isAnycrossEndpoint(null) === false &&
+        isAnycrossEndpoint(undefined) === false, null);
+    check('F54ac ★★★★★ Anycross 端点必须给出 CORS 风险提示（该地址默认无跨域头，浏览器会拦掉请求）',
+      (() => {
+        const t = describeAnycrossCorsRisk(ANYCROSS_TIANYANCHA_ENDPOINT);
+        return typeof t === 'string' && /Access-Control-Allow-Origin/.test(t) && /同步回调/.test(t);
+      })(), describeAnycrossCorsRisk(ANYCROSS_TIANYANCHA_ENDPOINT));
+    check('F54ac ★★★ 非 Anycross 端点不给 CORS 提示（自建代理提示的是另一套处置，别串味）',
+      describeAnycrossCorsRisk('https://your-proxy.example.com/api') === null &&
+        describeAnycrossCorsRisk('') === null, null);
+    check('F54ac ★★★★ validateCustomerApi 对 Anycross 端点带上 CORS 风险警告（保存时就该看见）',
+      (() => {
+        const issues = validateApiAc({
+          id: 'a', name: 'anycross', endpoint: ANYCROSS_TIANYANCHA_ENDPOINT, method: 'GET',
+        });
+        return issues.some((i) => i.level === 'warning' && /Access-Control-Allow-Origin/.test(i.message));
+      })(), null);
+    check('F54ac ★★★★★ 报错诊断对 Anycross 端点单独给「去改工作流响应头」的指引（而非让用户去建代理）',
+      (() => {
+        const a = classifyErrAc(new TypeError('Failed to fetch'), null, { endpoint: ANYCROSS_TIANYANCHA_ENDPOINT });
+        const b = classifyErrAc(new TypeError('Failed to fetch'), null, { endpoint: 'https://your-proxy.example.com/api' });
+        return a.kind === 'cors' && /集成平台|Anycross/.test(a.title) &&
+          /Access-Control-Allow-Origin/.test(a.action) && /同步回调/.test(a.action) &&
+          !/集成平台/.test(b.title) && b.kind === 'cors';
+      })(), classifyErrAc(new TypeError('Failed to fetch'), null, { endpoint: ANYCROSS_TIANYANCHA_ENDPOINT }).title);
+    check('F54ac ★★★ Anycross 搜索预设每次返回新对象（改一处不污染下一次）',
+      (() => {
+        const a = anycrossTianyanchaPreset();
+        a.endpoint = 'mutated';
+        a.resultPath = 'mutated';
+        const b = anycrossTianyanchaPreset();
+        return b.endpoint === ANYCROSS_TIANYANCHA_ENDPOINT &&
+          b.resultPath === 'result.items' && b.dupCheck === undefined;
+      })(), null);
+    check('F54ac ★★★ 两个天眼查预设**并存**且不互相覆盖（存量自建代理配置零破坏）',
+      (() => {
+        const t = tianyanchaPreset(), a = anycrossTianyanchaPreset();
+        return t.endpoint === '' && t.keywordParam === 'keyword' &&
+          a.endpoint === ANYCROSS_TIANYANCHA_ENDPOINT && a.keywordParam === 'CustomerName' &&
+          t.keywordParam !== a.keywordParam;
+      })(), null);
+
+    // ---------- ⑥d 客户档案库判重预设（2026-12-07，**第三条并列预设**） ----------
+    // 🔴🔴 本节锁死「判重工作流与搜索工作流**形态不同**」这件事。
+    //   用户实测响应体是 `{"IsNull":"不重复"}` —— 结论在顶层 IsNull、值是中文字面量、
+    //   方向是 truthy。
+    //   ⚠️ 2026-12-07 起，**企业搜索预设已撤销它那份 `error_code + falsy` 的判重契约**
+    //   （用户原话：「天眼查搜索无法『兼做客户是否已存在判重』。」）。
+    //   因此本节不再拿「搜索预设的方向」作对照物，改用一个**字面写死的** falsy 契约做反证 ——
+    //   反证的目的（「照抄另一个方向会全量判反」）不变，且不再依赖已撤销的那份契约。
+    {
+      const {
+        anycrossDupLibraryPreset,
+        ANYCROSS_DUP_ENDPOINT, ANYCROSS_DUP_LIB_RESULT_PATH, ANYCROSS_DUP_LIB_WHEN,
+        ANYCROSS_DUP_KEYWORD_PARAM,
+      } = await import('../src/utils/customerLookup.ts');
+
+      check('F54ac ★★★★★ 判重工作流的接口地址与搜索工作流**不是同一个**（两条独立工作流，绝不合并）',
+        ANYCROSS_DUP_ENDPOINT !== ANYCROSS_TIANYANCHA_ENDPOINT &&
+          anycrossDupLibraryPreset().endpoint === ANYCROSS_DUP_ENDPOINT &&
+          /^https:\/\/open\.feishu\.cn\/anycross\/trigger\/callback\/[A-Za-z0-9=_-]+$/.test(ANYCROSS_DUP_ENDPOINT),
+        { dup: ANYCROSS_DUP_ENDPOINT, search: ANYCROSS_TIANYANCHA_ENDPOINT });
+
+      check('F54ac ★★★★★ 判重工作流的结论路径是 IsNull（实测响应体 `{"IsNull":"不重复"}` 的顶层键）',
+        ANYCROSS_DUP_LIB_RESULT_PATH === 'IsNull' &&
+          anycrossDupLibraryPreset().dupCheck.resultPath === 'IsNull' &&
+          anycrossDupLibraryPreset().resultPath === 'IsNull', null);
+
+      check('F54ac ★★★★★ 判重工作流的方向是 **truthy**（「IsNull 写着『重复』才判重复」）',
+        ANYCROSS_DUP_LIB_WHEN === 'truthy' &&
+          anycrossDupLibraryPreset().dupCheck.duplicateWhen === 'truthy',
+        { dupLib: ANYCROSS_DUP_LIB_WHEN });
+
+      check('F54ac ★★★★ 判重工作流的参数名同样是 CustomerName',
+        ANYCROSS_DUP_KEYWORD_PARAM === 'CustomerName' &&
+          anycrossDupLibraryPreset().keywordParam === 'CustomerName', null);
+
+      check('F54ac ★★★★ 判重工作流预设的契约**完整可用**（否则字段一开启档案库校验就全员提交失败）',
+        isDupContractReady(anycrossDupLibraryPreset()), anycrossDupLibraryPreset().dupCheck);
+
+      /**
+       * ★★★★★ 用**实测响应**复核方向：这是本节最有价值的一条。
+       *   实测：`{"IsNull":"不重复"}` → 必须判 `clear`（放行）。
+       *   `{"IsNull":"重复"}`     → 必须判 `dup`（拦下）。
+       */
+      check('F54ac ★★★★★ 用真实响应复核判重方向：`{"IsNull":"不重复"}` → 放行；`{"IsNull":"重复"}` → 拦下',
+        (() => {
+          const c = anycrossDupLibraryPreset().dupCheck;
+          const clear = judgeDupPayload({ IsNull: '不重复' }, c);
+          const dup = judgeDupPayload({ IsNull: '重复' }, c);
+          return clear.verdict === 'clear' && dup.verdict === 'dup';
+        })(), (() => {
+          const c = anycrossDupLibraryPreset().dupCheck;
+          return JSON.stringify({
+            notDup: judgeDupPayload({ IsNull: '不重复' }, c).verdict,
+            dup: judgeDupPayload({ IsNull: '重复' }, c).verdict,
+          });
+        })());
+
+      /**
+       * 🔴 反证：把方向错配成 `falsy`（=照抄搜索工作流）→ 「不重复」会被判成**重复**，
+       *   即拦住所有新客户。这条断言存在的意义就是「证明这个坑真的会踩」。
+       */
+      check('F54ac ★★★★★ 反证：方向若照抄搜索工作流的 falsy，「不重复」会被判成**重复**（拦住全部新客户）',
+        (() => {
+          const bad = { enabled: true, resultPath: 'IsNull', duplicateWhen: 'falsy', message: '' };
+          return judgeDupPayload({ IsNull: '不重复' }, bad).verdict === 'dup';
+        })(), null);
+
+      check('F54ac ★★★★ 判重预设每次返回新对象（改一处不污染下一次）',
+        (() => {
+          const a = anycrossDupLibraryPreset();
+          a.dupCheck.resultPath = 'mutated';
+          a.endpoint = 'mutated';
+          const b = anycrossDupLibraryPreset();
+          return b.dupCheck.resultPath === 'IsNull' && b.endpoint === ANYCROSS_DUP_ENDPOINT;
+        })(), null);
+
+      check('F54ac ★★★ 判重预设声明不需要鉴权（密钥在集成平台连接器里）',
+        anycrossDupLibraryPreset().needsAuth === false, anycrossDupLibraryPreset().needsAuth);
+
+      check('F54ac ★★★ 三个预设**全部并存**、互不覆盖（存量配置零破坏）',
+        (() => {
+          const t = tianyanchaPreset();
+          const a = anycrossTianyanchaPreset();
+          const d = anycrossDupLibraryPreset();
+          return t.endpoint === '' &&
+            // 🔴 搜索预设**不再带判重契约**（2026-12-07 撤销），判重只属于判重预设
+            a.endpoint === ANYCROSS_TIANYANCHA_ENDPOINT && a.dupCheck === undefined &&
+            d.endpoint === ANYCROSS_DUP_ENDPOINT && d.dupCheck.resultPath === 'IsNull' &&
+            d.dupCheck.duplicateWhen === 'truthy' &&
+            a.endpoint !== d.endpoint;
+        })(), null);
+      check('F54ac ★★★★★ 搜索预设与判重预设的**职责严格分开**（搜索端无判重契约、判重端有）',
+        anycrossTianyanchaPreset().dupCheck === undefined &&
+          anycrossDupLibraryPreset().dupCheck !== undefined &&
+          isDupContractReady(anycrossDupLibraryPreset()) === true, null);
+
+      // 源码级接线：两个配置入口都必须有该按钮且**真的调用**预设函数（调用形态，不是裸词）
+      {
+        const strip6d = (src) =>
+          src.replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/(^|\s)\/\/[^\n]*/g, '$1');
+        const read6d = async (rel) =>
+          strip6d(await fsp54.readFile(new URL(rel, import.meta.url), 'utf8'));
+        /**
+         * 🔴 文案「填入客户档案库判重」必须**锚点切片**判定：
+         *   `grep -c` 实测它在每个文件里出现 ≥1 次，但同组其它按钮文案（「填入天眼查（Anycross）」）
+         *   在字段弹窗里出现 2 处（按钮 + 说明段落）——同类假绿已在本项目踩过（§14.7）。
+         *   故一律从「绑定 onClick 的锚点」往后切片，确认文案落在该段内。
+         */
+        const labelNear = (src, anchor, label, len = 900) => {
+          const i = src.indexOf(anchor);
+          if (i < 0) return false;
+          return src.slice(i, i + len).includes(label);
+        };
+
+        const cae6d = await read6d('../src/components/ConfigPanel/CustomerApiEditor.tsx');
+        check('F54ac ★★★★★ 接口编辑器有「填入客户档案库判重」且**真的调用**预设函数',
+          // 锚点 = 唯一的一次 `anycrossDupLibraryPreset()` 调用（函数体内）
+          labelNear(cae6d, 'anycrossDupLibraryPreset()', '填入客户档案库判重') &&
+            /onClick=\{\(\) => \{/.test(cae6d), null);
+        check('F54ac ★★★★ 接口卡点该预设时把 endpoint / keywordParam / dupCheck 一并写回',
+          labelNear(cae6d, 'anycrossDupLibraryPreset()', 'dupCheck: p.dupCheck') &&
+            labelNear(cae6d, 'anycrossDupLibraryPreset()', 'keywordParam: p.keywordParam') &&
+            labelNear(cae6d, 'anycrossDupLibraryPreset()', 'endpoint: p.endpoint'), null);
+        /**
+         * 🔴🔴 反向锁死：**搜索预设的按钮绝不再写回 dupCheck**（2026-12-07 撤销）。
+         *   锚点 = 搜索预设的调用点 `anycrossTianyanchaPreset()`；该调用在文件里唯一。
+         *   若有人把 `dupCheck: p.dupCheck` 加回这一段，本断言立刻变红。
+         */
+        check('F54ac ★★★★★ 企业搜索预设的按钮**不再写回判重契约**（搜索不能兼做档案库判重）',
+          (() => {
+            const i = cae6d.indexOf('anycrossTianyanchaPreset()');
+            if (i < 0) return false;
+            // 取到该按钮 onClick 结束（下一个 `</Button>`）为止的一段
+            const j = cae6d.indexOf('</Button>', i);
+            const seg = j > i ? cae6d.slice(i, j) : cae6d.slice(i, i + 1200);
+            return !/dupCheck/.test(seg);
+          })(), (() => {
+            const i = cae6d.indexOf('anycrossTianyanchaPreset()');
+            const j = cae6d.indexOf('</Button>', i);
+            return i > 0 && j > i ? cae6d.slice(i, j).replace(/\s+/g, ' ').slice(0, 200) : null;
+          })());
+
+        const cle6d = await read6d('../src/components/ConfigPanel/CustomerLookupEditor.tsx');
+        /**
+         * 🔴🔴 2026-12-07 合并唯一入口后，本组断言从「锁死字段弹窗内联编辑」
+         *   反转为「**锁死字段弹窗不再内联编辑**」。
+         *
+         *   用户原话：「字段处配置『启用客户档案录入』和配置页下方『客户档案录入接口』处
+         *   有何区别？能否只保留一处配置接口入口，避免产生歧义。」
+         *   → 登记入口唯一 = 配置面板「05 客户档案录入接口」区块（`CustomerApiEditor`）。
+         *   字段弹窗只负责「这个字段用哪个接口」。
+         *
+         * ⚠️ 断言必须同时验证**两个方向**，否则「只在名上删掉、实际还留着」照样绿：
+         *   ① 字段弹窗里**没有**这三个预设按钮的调用点（违规清单必须为空）；
+         *   ② 字段弹窗里**有**指向 05 区块的指引文案。
+         */
+        check('F54ac ★★★★★ 字段弹窗**不再**内联接口预设按钮（唯一入口＝配置面板 05 区块）',
+          (() => {
+            // 逐处扫描：把三个预设「调用点」逐个找，任何一个存在就是违规（第二入口复活）
+            const offenders = [
+              'applyDupLibraryPreset',
+              'applyAnycrossPreset',
+              'applyTianyanchaPreset',
+            ].filter((fn) => cle6d.includes(fn));
+            return offenders.length === 0;
+          })(), null);
+        check('F54ac ★★★★★ 字段弹窗明确把用户**指向唯一入口**「05 客户档案录入接口」',
+          /05 客户档案录入接口/.test(cle6d) &&
+            // 必须说清「本弹窗只选不改」，否则用户仍会以为这里能改
+            /只有一个登记入口/.test(cle6d), null);
+        check('F54ac ★★★★ 字段弹窗**不再**有接口草稿态/本地注册表副本（否则两处副本互相覆盖）',
+          !/apiDraft/.test(cle6d) && !/setApisLocal/.test(cle6d) && !/onSaveApis/.test(cle6d), null);
+      }
+    }
+
+    check('F54 ★★★ createCustomerApiDraft 缺省值正确（未配也应是可用形态）',
+      (() => {
+        const d = createCustomerApiDraft('x');
+        return d.id === 'x' && d.method === 'GET' && d.keywordParam === 'keyword' &&
+          d.timeoutMs === 8000 && Array.isArray(d.headers) && Array.isArray(d.extraParams);
+      })(), null);
+    check('F54 ★★★★ normalizeApiDraft 对 headers 做**深拷贝**（否则「取消」取消不掉已改的值）',
+      (() => {
+        const src = { id: 'a', headers: [{ key: 'Authorization', value: 't' }] };
+        const d = normalizeApiDraft(src, 'fb');
+        d.headers.push({ key: 'X', value: 'y' });
+        d.headers[0].value = 'changed';
+        return src.headers.length === 1 && src.headers[0].value === 't';
+      })(), null);
+    check('F54 ★★★ normalizeApiDraft 补齐缺省（缺 method/keywordParam/timeoutMs 也不致 undefined）',
+      (() => {
+        const d = normalizeApiDraft({ id: 'a' }, 'fb');
+        return d.method === 'GET' && d.keywordParam === 'keyword' && d.timeoutMs === 8000;
+      })(), null);
+    check('F54 ★★★ normalizeApiDraft 对空值回落空白草稿（「还没有接口」时可直接开填）',
+      normalizeApiDraft(null, 'fb').id === 'fb' && normalizeApiDraft(undefined, 'fb').endpoint === '', null);
+    check('F54 ★★★★ 凭证读取**大小写不敏感**（用户手填 authorization 也要认出来）',
+      readAuthCredential([{ key: 'authorization', value: 'abc' }]) === 'abc' &&
+        readAuthCredential([{ key: 'AUTHORIZATION', value: 'def' }]) === 'def', null);
+    check('F54 ★★★★ 凭证写入是**替换**语义，绝不留两条 Authorization（否则哪条生效不可知）',
+      (() => {
+        const next = writeAuthCredential([{ key: 'authorization', value: 'old' }], 'new');
+        return next.filter((h) => h.key.toLowerCase() === 'authorization').length === 1 &&
+          next[0].value === 'new';
+      })(), null);
+    check('F54 ★★★ 凭证写空 → 移除该行（不留空凭证行占位）',
+      writeAuthCredential([{ key: 'Authorization', value: 'x' }], '').length === 0, null);
+    check('F54 ★★★ 凭证写入保留其它请求头（不能为了写凭证把别的头冲掉）',
+      (() => {
+        const next = writeAuthCredential([{ key: 'X-Trace', value: '1' }], 'tok');
+        return next.length === 2 && next.some((h) => h.key === 'X-Trace') &&
+          next.some((h) => h.key === 'Authorization');
+      })(), null);
+    check('F54 ★★ readApiErrorCode 兼容 snake_case 与 camelCase',
+      readApiErrorCode({ error_code: 1 }) === 1 && readApiErrorCode({ errorCode: 2 }) === 2, null);
+    check('F54 ★★ readApiErrorReason 依次尝试 reason / message / msg',
+      readApiErrorReason({ reason: 'r' }) === 'r' &&
+        readApiErrorReason({ message: 'm' }) === 'm' &&
+        readApiErrorReason({ msg: 'g' }) === 'g', null);
+    check('F54 ★★ 数组响应不读错误码（不误判）',
+      readApiErrorCode([1, 2]) === undefined && readApiErrorReason([1]) === '', null);
+
+    // ---------- ⑦ diagnoseLookupResponse：配置端「测试连接」的结论 ----------
+    const { diagnoseLookupResponse } = await import('../src/utils/customerLookup.ts');
+    check('F54 ★★★ 路径正确 → ok 且给出条数（配置者一眼看出配对了）',
+      (() => {
+        const d = diagnoseLookupResponse(
+          { error_code: 0, result: { items: [{ name: 'A' }, { name: 'B' }] } },
+          { resultPath: 'result.items', nameField: 'name' }
+        );
+        return d.ok && d.rawCount === 2 && d.candidates.length === 2 && d.pathDetected === false;
+      })(), null);
+    check('F54 ★★★★ 路径配错 → 自动探测并**明确告知该填什么**（配置者不必猜）',
+      (() => {
+        const d = diagnoseLookupResponse(
+          { error_code: 0, data: { list: [{ name: 'A' }] } }, { resultPath: 'result.items', nameField: 'name' }
+        );
+        return d.ok && d.pathDetected === true && d.containerPath === 'data.list' &&
+          /请把「结果数据路径」改为 data\.list/.test(d.message);
+      })(), null);
+    check('F54 ★★★ 业务错误码非 0 → ok=false 且如实说明',
+      (() => {
+        const d = diagnoseLookupResponse({ error_code: 300002, reason: '账号失效' }, { resultPath: 'result.items' });
+        return d.ok === false && d.rawCount === 0 && /凭证/.test(d.message);
+      })(), null);
+    check('F54 ★★★ 响应里根本没有数组 → 如实列出顶层字段（便于定位代理返回了什么）',
+      (() => {
+        const d = diagnoseLookupResponse({ a: 1, b: 2 }, { resultPath: 'result.items' });
+        return d.ok === false && /顶层字段/.test(d.message) && /a/.test(d.message);
+      })(), null);
+    check('F54 ★★★ 数组取到但没解析出名字 → 提示检查 nameField（而不是含糊的「没查到」）',
+      (() => {
+        const d = diagnoseLookupResponse({ items: [{ foo: 'x' }] }, { resultPath: 'items', nameField: 'name' });
+        return d.ok === true && d.rawCount === 1 && d.candidates.length === 0 && /企业名称字段名/.test(d.message);
+      })(), null);
+
+    // ---------- ⑦b 诊断：单个公司对象（精确查询类接口，2026-12-04 修复） ----------
+    //
+    // 🔴 这是「明明查到了却报没找到」的真因：旧实现只判 Array.isArray，
+    //   精确查询类接口（天眼查 819 baseinfoV3）的 result 是单个对象 → 掉进自动探测分支
+    //   → 反过来建议「请把结果路径改为 xxx」，而那里根本没有数组，怎么改都不对。
+    const tycBaseinfoV3_54 = {
+      error_code: 0,
+      reason: 'ok',
+      result: {
+        id: 2318455639,
+        name: '北京金堤科技有限公司',
+        creditCode: '9111010831813798XE',
+        regStatus: '存续',
+        historyNameList: [],
+      },
+    };
+    check('F54 ★★★★ 诊断：单个对象判为**读取成功**，不再建议改路径（精确查询类接口的核心修复）',
+      (() => {
+        const d = diagnoseLookupResponse(tycBaseinfoV3_54, { resultPath: 'result', nameField: 'name' });
+        return d.ok === true && d.pathDetected === false &&
+          d.candidates.length === 1 && /单个公司对象/.test(d.message);
+      })(), diagnoseLookupResponse(tycBaseinfoV3_54, { resultPath: 'result', nameField: 'name' }).message);
+    check('F54 ★★★ 诊断：单个对象但名字字段取不到 → 如实提示检查字段名（不谎报成功）',
+      (() => {
+        const d = diagnoseLookupResponse({ error_code: 0, result: { foo: 'x' } }, { resultPath: 'result', nameField: 'name' });
+        return d.ok === true && d.rawCount === 1 && d.candidates.length === 0 && /企业名称字段名/.test(d.message);
+      })(), null);
+    check('F54 ★★★ 诊断：单个对象不再因 historyNameList 空数组而误报「请改为 historyNameList」',
+      (() => {
+        // 这是旧实现会给出的荒唐建议：让用户把路径指向「曾用名列表」
+        const d = diagnoseLookupResponse(tycBaseinfoV3_54, { resultPath: 'result.items', nameField: 'name' });
+        return !/historyNameList/.test(d.message);
+      })(), null);
+
+    // ---------- ⑧ classifyLookupError：CORS / 超时 / HTTP / JSON 分类 ----------
+    const { classifyLookupError } = await import('../src/utils/customerLookup.ts');
+    check('F54 ★★★★ Failed to fetch → cors（不能只说「网络错误」，必须列三种互斥原因）',
+      (() => {
+        const i = classifyLookupError(new TypeError('Failed to fetch'), null, { endpoint: 'https://a.test/c' });
+        return i.kind === 'cors' && /Access-Control-Allow-Origin/.test(i.action) && /OPTIONS/.test(i.action);
+      })(), null);
+    check('F54 ★★★★ CORS 提示必须点明「被拦的请求不出现在 Network 面板」（否则用户无从排查）',
+      /不会出现在 Network 面板里/.test(
+        classifyLookupError(new TypeError('Failed to fetch'), null, {}).action
+      ), null);
+    check('F54 ★★★ CORS 提示带域名（用户可核对地址是否写对）',
+      /a\.test/.test(classifyLookupError(new TypeError('Failed to fetch'), null, { endpoint: 'https://a.test/x' }).action), null);
+    check('F54 ★★★ AbortError → timeout（与「外部取消」在请求层已用显式标记区分）',
+      classifyLookupError(Object.assign(new Error('aborted'), { name: 'AbortError' }), null, {}).kind === 'timeout', null);
+    check('F54 ★★★ HTTP 401/403 → 指向代理鉴权',
+      /鉴权|token/.test(classifyLookupError(new Error('HTTP 403'), 403, {}).action), null);
+    check('F54 ★★★ HTTP 404 → 指向地址核对（带域名）',
+      /核对/.test(classifyLookupError(new Error('HTTP 404'), 404, { endpoint: 'https://a.test/x' }).action) &&
+        /a\.test/.test(classifyLookupError(new Error('HTTP 404'), 404, { endpoint: 'https://a.test/x' }).action), null);
+    check('F54 ★★ HTTP 5xx → 指向服务端日志',
+      classifyLookupError(new Error('HTTP 502'), 502, {}).kind === 'http', null);
+    check('F54 ★★★ 非 JSON 响应（网关 HTML 错误页）→ kind=json',
+      classifyLookupError(new SyntaxError('响应不是合法 JSON'), null, {}).kind === 'json', null);
+    check('F54 ★★ 未知异常 → unknown 且带上原始信息',
+      /boom/.test(classifyLookupError(new Error('boom'), null, {}).action), null);
+
+    // ---------- ⑨ 防脏数据判定：judgeLookupValue（本次需求的核心目的） ----------
+    const { judgeLookupValue, matchesCandidate, resolveMinChars, shouldLookup } =
+      await import('../src/utils/customerLookup.ts');
+    check('F54 ★★★ 空值 → 接受（空值另由必填校验负责，不属「脏数据」）',
+      judgeLookupValue({ value: '' }).accepted === true &&
+        judgeLookupValue({ value: '   ' }).reason === 'empty', null);
+    check('F54 ★★★★ 值 === 已确认的规范名 → 接受（用户确实从候选里选过）',
+      (() => {
+        const r = judgeLookupValue({ value: '阿里巴巴（中国）有限公司', confirmed: '阿里巴巴（中国）有限公司' });
+        return r.accepted === true && r.reason === 'confirmed';
+      })(), null);
+    check('F54 ★★★★ 已确认值只需归一化后相等（全角/半角括号、大小写差异不误判）',
+      judgeLookupValue({ value: '阿里巴巴(中国)有限公司', confirmed: '阿里巴巴（中国）有限公司' }).accepted === true, null);
+    check('F54 ★★★★ 未确认的手打值 → 拒绝（这就是「防止脏数据入库」的技术落点）',
+      (() => {
+        const r = judgeLookupValue({ value: '阿里吧吧有限公司', confirmed: '' });
+        return r.accepted === false && r.reason === 'unconfirmed';
+      })(), null);
+    check('F54 ★★★★ 用户改过值（≠ 已确认快照）→ 拒绝（改一个字也是新值，仍需重新选）',
+      judgeLookupValue({ value: '阿里巴巴（中国）有限公司 ', confirmed: '腾讯' }).accepted === false, null);
+    check('F54 ★★★ allowFreeText=true → 接受手打值（查不到的小微客户，配置者明确放行）',
+      (() => {
+        const r = judgeLookupValue({ value: '某小微客户', confirmed: '', allowFreeText: true });
+        return r.accepted === true && r.reason === 'free-allowed';
+      })(), null);
+    // 🔴 关键防误判：判定只依赖 confirmed 快照，**不依赖候选列表**（候选是易失的）
+    check('F54 ★★★★ 判定不依赖候选列表：候选已清空时，合法值仍被接受（否则会把合法值误清空）',
+      (() => {
+        // 模拟「用户选好后下拉收起、candidates 清空」的时序
+        const r = judgeLookupValue({ value: '规范公司名', confirmed: '规范公司名', allowFreeText: false });
+        return r.accepted === true;
+      })(), null);
+    check('F54 ★★ matchesCandidate 是提示性判定（用于失焦即时反馈）',
+      matchesCandidate('阿里巴巴（中国）有限公司', [{ name: '阿里巴巴(中国)有限公司' }]) === true &&
+        matchesCandidate('别的公司', [{ name: '阿里巴巴（中国）有限公司' }]) === false, null);
+    check('F54 ★★ matchesCandidate 空值 / 空候选 → false（不误报命中）',
+      matchesCandidate('', [{ name: 'A' }]) === false && matchesCandidate('A', []) === false, null);
+    check('F54 ★★★ minChars 缺省 2、被夹在 1~10',
+      resolveMinChars(undefined) === 2 && resolveMinChars(0) === 1 &&
+        resolveMinChars(100) === 10 && resolveMinChars(2.7) === 2, null);
+    check('F54 ★★★ shouldLookup 按 minChars 拦截（每敲一字就打接口会烧配额 + 吃并发）',
+      shouldLookup('阿', 2) === false && shouldLookup('阿里', 2) === true &&
+        shouldLookup('  阿里  ', 2) === true && shouldLookup('', 2) === false, null);
+
+    // ---------- ⑩ 文案生成：失败绝不说成「未找到」 ----------
+    const { buildLookupFooterText, buildLookupEmptyContent, buildUnconfirmedHint, buildNoMatchHint } =
+      await import('../src/utils/customerLookup.ts');
+    check('F54 ★★★★ 查询失败时文案**明说不等于「没有匹配的企业」**（绝不能把失败说成空结果）',
+      (() => {
+        const t = buildLookupFooterText({ searching: false, hasError: true, minChars: 2, typedLength: 3, queried: true, candidateCount: 0 });
+        return /查询失败/.test(t) && /不等于「没有匹配的企业」/.test(t);
+      })(), null);
+    check('F54 ★★★ 空态文案同样区分失败与没查到',
+      buildLookupEmptyContent({ searching: false, hasError: true, typedLength: 3, minChars: 2, queried: true }) === '查询失败，详见上方说明' &&
+        buildLookupEmptyContent({ searching: false, hasError: false, typedLength: 3, minChars: 2, queried: true, allowFreeText: false }) ===
+          '未找到匹配的企业，请换个关键字或核对公司全称', null);
+    check('F54 ★★ 未达阈值时提示还差几个字',
+      /输入至少 2 个字/.test(buildLookupFooterText({ searching: false, hasError: false, minChars: 2, typedLength: 1, queried: false, candidateCount: 0 })), null);
+    check('F54 ★★ 查询中 / 准备中就绪文案各自成立',
+      buildLookupFooterText({ searching: true, hasError: false, minChars: 2, typedLength: 3, queried: false, candidateCount: 0 }) === '正在查询企业库…' &&
+        buildLookupFooterText({ searching: false, hasError: false, minChars: 2, typedLength: 3, queried: false, candidateCount: 0 }) === '按回车或稍候即可查询', null);
+    check('F54 ★★ 找到候选时提示点击选择 + 截断如实提示',
+      (() => {
+        const t = buildLookupFooterText({ searching: false, hasError: false, minChars: 2, typedLength: 3, queried: true, candidateCount: 5, rawCount: 80 });
+        return /找到 5 个候选/.test(t) && /接口返回 80 条/.test(t) && /请点击选择规范全称/.test(t);
+      })(), null);
+    check('F54 ★★ 已选定时文案变为「已选定」（给用户完成感）',
+      /已选定/.test(buildLookupFooterText({ searching: false, hasError: false, minChars: 2, typedLength: 3, queried: true, candidateCount: 5, confirmed: true })), null);
+    check('F54 ★★★ 未确认清空的提示说明「已清空」（用户不会以为系统吃数据）',
+      /已清空未确认的内容/.test(buildUnconfirmedHint()), null);
+    check('F54 ★★ 配置者可自定义未确认提示文案',
+      buildUnconfirmedHint('自定义') === '自定义', null);
+    check('F54 ★★★ 查不到候选的提示可自定义，缺省指向换关键字',
+      buildNoMatchHint('') !== '' && /更完整的公司名关键字/.test(buildNoMatchHint(null)) &&
+        buildNoMatchHint('自定义') === '自定义', null);
+
+    // ---------- ⑪ 请求层真实调用（注入 mock fetch，绝不真联网） ----------
+    {
+      const st = await import('../src/services/customerApi.ts');
+      const { queryCompanyCandidates, testCustomerApi, lookupForField, clearLookupCache, cancelAllLookups } = st;
+
+      const calls54 = [];
+      const jsonRes54 = (body, status = 200) => ({
+        ok: status >= 200 && status < 300,
+        status,
+        text: async () => (typeof body === 'string' ? body : JSON.stringify(body)),
+      });
+      const installFetch54 = (h) => {
+        globalThis.fetch = async (url, init) => {
+          calls54.push({ url, init });
+          return h(url, init);
+        };
+      };
+      const api54 = { id: 'a54', name: 'proxy', endpoint: 'https://p54.test/company', resultPath: 'result.items', timeoutMs: 3000 };
+
+      // （1）成功
+      clearLookupCache(); calls54.length = 0;
+      installFetch54(async () => jsonRes54({ error_code: 0, result: { items: [{ name: '阿里巴巴（中国）有限公司', creditCode: '91' }] } }));
+      let r54 = await queryCompanyCandidates(api54, '阿里');
+      check('F54 ★★★★ 成功返回候选且无 error（成功与失败是互斥的两种事实）',
+        r54.candidates.length === 1 && r54.candidates[0].name === '阿里巴巴（中国）有限公司' && r54.error === undefined, r54.error);
+      check('F54 ★★ 请求 URL 与关键字正确落到代理', calls54[0].url === 'https://p54.test/company?keyword=%E9%98%BF%E9%87%8C', calls54[0].url);
+      check('F54 ★★★ credentials=omit（不携带第三方 cookie，避免额外预检失败）',
+        calls54[0].init.credentials === 'omit', null);
+      check('F54 ★★ cache=no-store（企业列表不参与缓存协商，避免陈旧）',
+        calls54[0].init.cache === 'no-store', null);
+
+      // （2）缓存
+      calls54.length = 0;
+      r54 = await queryCompanyCandidates(api54, '阿里');
+      check('F54 ★★ 同关键字二次查询命中缓存不发请求', calls54.length === 0 && r54.candidates.length === 1, calls54.length);
+      calls54.length = 0;
+      await queryCompanyCandidates({ ...api54, endpoint: 'https://p54.test/v2' }, '阿里');
+      check('F54 ★★★ 缓存键含 endpoint：改地址后必须重新请求（否则出现「配置改了结果没变」的错觉）',
+        calls54.length === 1, calls54.length);
+
+      // （3）300000 无结果 → 空且无 error（不是故障）
+      clearLookupCache(); calls54.length = 0;
+      installFetch54(async () => jsonRes54({ error_code: 300000, reason: 'no result' }));
+      r54 = await queryCompanyCandidates(api54, '不存在的公司');
+      check('F54 ★★★★ 300000 → 空候选且**无 error**（界面显示「未找到匹配」，不是红色故障框）',
+        r54.candidates.length === 0 && r54.error === undefined && String(r54.apiCode) === '300000', r54.error);
+
+      // （4）业务错误码 → 报错
+      clearLookupCache();
+      installFetch54(async () => jsonRes54({ error_code: 300002, reason: 'account invalid' }));
+      r54 = await queryCompanyCandidates(api54, '阿里');
+      check('F54 ★★★ 300002 → kind=api 的 error（与「没查到」严格区分）',
+        r54.error?.kind === 'api' && /凭证/.test(r54.error?.action ?? ''), r54.error);
+
+      // （5）HTTP 500
+      clearLookupCache(); installFetch54(async () => jsonRes54('oops', 500));
+      r54 = await queryCompanyCandidates(api54, '阿里');
+      check('F54 ★★★ HTTP 500 → kind=http 且标题带状态码',
+        r54.error?.kind === 'http' && /500/.test(r54.error?.title ?? ''), r54.error);
+      check('F54 ★★★ HTTP 500 时候选必须为空（绝不返回部分结果混淆视听）', r54.candidates.length === 0, null);
+
+      // （6）非 JSON（网关 HTML 错误页）
+      clearLookupCache(); installFetch54(async () => jsonRes54('<html>502 Bad Gateway</html>', 200));
+      r54 = await queryCompanyCandidates(api54, '阿里');
+      check('F54 ★★★★ HTML 响应 → kind=json（**绝不当作空结果**，否则「代理坏了」被说成「这家公司不存在」）',
+        r54.error?.kind === 'json' && r54.candidates.length === 0, r54.error);
+
+      // （7）resultPath 配错 → config 错误且不缓存
+      clearLookupCache(); calls54.length = 0;
+      installFetch54(async () => jsonRes54({ data: { list: [{ name: 'A' }] } }));
+      r54 = await queryCompanyCandidates({ ...api54, resultPath: 'result.items' }, '阿里');
+      check('F54 ★★★★ 路径取不到数组 → kind=config（不是「没查到」，必须报出来）',
+        r54.error?.kind === 'config', r54.error);
+      check('F54 ★★★ 配置错误提示指向「测试连接」（配置者可自查）', /测试连接/.test(r54.error?.action ?? ''), null);
+      calls54.length = 0;
+      await queryCompanyCandidates({ ...api54, resultPath: 'result.items' }, '阿里');
+      check('F54 ★★★★ 配置错误**不入缓存**（否则用户永远看到「未找到匹配」而配置者以为配好了）',
+        calls54.length === 1, calls54.length);
+
+      // （8）空数组（真的没查到）→ 无 error
+      clearLookupCache(); installFetch54(async () => jsonRes54({ error_code: 0, result: { items: [] } }));
+      r54 = await queryCompanyCandidates(api54, '空的');
+      check('F54 ★★★★ 结果数组确实是空的 → 无 error（与「失败」严格区分）',
+        r54.error === undefined && r54.candidates.length === 0, r54.error);
+
+      // （9）网络失败
+      clearLookupCache(); installFetch54(async () => { throw new TypeError('Failed to fetch'); });
+      r54 = await queryCompanyCandidates(api54, '阿里');
+      check('F54 ★★★ Failed to fetch → kind=cors 且提示可操作',
+        r54.error?.kind === 'cors' && /CORS/.test(r54.error?.action ?? ''), r54.error);
+
+      // （10）超时
+      clearLookupCache();
+      installFetch54((url, init) => new Promise((_, rej) => {
+        const t = setTimeout(() => rej(Object.assign(new Error('aborted'), { name: 'AbortError' })), 300);
+        init.signal.addEventListener('abort', () => { clearTimeout(t); rej(Object.assign(new Error('aborted'), { name: 'AbortError' })); });
+      }));
+      r54 = await queryCompanyCandidates({ ...api54, timeoutMs: 1000 }, '超时词');
+      check('F54 ★★★ 超时 → kind=timeout', r54.error?.kind === 'timeout', r54.error);
+
+      // （11）外部取消 → 静默（这是「用户还在打字」的正常行为）
+      clearLookupCache();
+      installFetch54((url, init) => new Promise((_, rej) => {
+        init.signal.addEventListener('abort', () => rej(Object.assign(new Error('aborted'), { name: 'AbortError' })));
+      }));
+      const ctrl54 = new AbortController();
+      const pCanc54 = queryCompanyCandidates({ ...api54, endpoint: 'https://p54.test/cancel' }, '取消词', { signal: ctrl54.signal });
+      setTimeout(() => ctrl54.abort(), 30);
+      r54 = await pCanc54;
+      check('F54 ★★★★ 外部取消 → **无 error** 且 candidates 空（绝不闪超时红框，否则每敲一字闪一次）',
+        r54.error === undefined && r54.candidates.length === 0, r54.error);
+      check('F54 ★★★★ 外部取消带显式 canceled 标记（与「真的没查到」形态相同，必须有标志区分）',
+        r54.canceled === true, r54);
+
+      // （12）并发复用
+      clearLookupCache(); calls54.length = 0;
+      installFetch54(async () => { await new Promise((s) => setTimeout(s, 60)); return jsonRes54({ error_code: 0, result: { items: [{ name: 'X' }] } }); });
+      const api54b = { ...api54, endpoint: 'https://p54.test/dedup' };
+      const [ra54, rb54] = await Promise.all([
+        queryCompanyCandidates(api54b, '同词'),
+        queryCompanyCandidates(api54b, '同词'),
+      ]);
+      check('F54 ★★★ 同 (接口+关键字) 并发只打一次接口（飞书单 block 并发上限 5，不能浪费）',
+        calls54.length === 1 && ra54.candidates.length === 1 && rb54.candidates.length === 1, calls54.length);
+
+      // （13）配置缺失
+      r54 = await queryCompanyCandidates({ id: 'z' }, '阿里');
+      check('F54 ★★★ 空 endpoint → config 错误（不静默返回空）', r54.error?.kind === 'config', r54.error);
+      r54 = await queryCompanyCandidates(api54, '   ');
+      check('F54 ★★ 空关键字 → config 错误', r54.error?.kind === 'config', r54.error);
+
+      // （14）testCustomerApi 绕开缓存（配置者改完配置要立刻验证）
+      clearLookupCache(); calls54.length = 0;
+      installFetch54(async () => jsonRes54({ error_code: 0, result: { items: [{ name: 'A' }] } }));
+      await queryCompanyCandidates({ ...api54, endpoint: 'https://p54.test/t1' }, 'kw');
+      const nBefore54 = calls54.length;
+      await testCustomerApi({ ...api54, endpoint: 'https://p54.test/t1' }, 'kw');
+      check('F54 ★★★ 测试连接绕开缓存（强制真打接口）', calls54.length === nBefore54 + 1, calls54.length - nBefore54);
+      const tr54 = await testCustomerApi({ ...api54, endpoint: 'https://p54.test/t1' }, 'kw');
+      check('F54 ★★ 测试连接保留响应原文（配置者要看实际返回）', tr54.rawPayload !== undefined, null);
+
+      // （15）lookupForField 组装（把「接口解析失败」也统一成一种错误形态）
+      clearLookupCache(); calls54.length = 0;
+      installFetch54(async () => jsonRes54({ error_code: 0, result: { items: [{ name: 'B' }] } }));
+      r54 = await lookupForField({ apis: [api54], apiId: '', keyword: 'kw2' });
+      check('F54 ★★ lookupForField 回落第一个接口并可查', r54.candidates.length === 1, r54);
+      r54 = await lookupForField({ apis: [api54], apiId: 'missing', keyword: 'kw2' });
+      check('F54 ★★★★ lookupForField 的 apiId 失配 → config 错误（不换别的接口查）',
+        r54.error?.kind === 'config', r54.error);
+      r54 = await lookupForField({ apis: [], apiId: '', keyword: 'kw2' });
+      check('F54 ★★★ lookupForField 无接口 → config 错误且提示联系配置者',
+        r54.error?.kind === 'config' && /联系表单配置者/.test(r54.error?.action ?? ''), r54.error);
+
+      // （16）POST 请求体
+      clearLookupCache(); calls54.length = 0;
+      installFetch54(async () => jsonRes54({ error_code: 0, result: { items: [] } }));
+      await queryCompanyCandidates({ ...api54, endpoint: 'https://p54.test/post', method: 'POST' }, 'kw3');
+      check('F54 ★★★ POST 请求体含关键字且带 Content-Type',
+        calls54[0].init.method === 'POST' &&
+          JSON.parse(calls54[0].init.body).keyword === 'kw3' &&
+          calls54[0].init.headers['Content-Type'] === 'application/json', calls54[0].init);
+
+      // （17）cancelAllLookups（组件卸载清理）
+      clearLookupCache();
+      installFetch54((url, init) => new Promise((_, rej) => init.signal.addEventListener('abort', () => rej(Object.assign(new Error('aborted'), { name: 'AbortError' })))));
+      const pAll54 = queryCompanyCandidates({ ...api54, endpoint: 'https://p54.test/all' }, 'kw4');
+      cancelAllLookups();
+      r54 = await pAll54;
+      check('F54 ★★★★ cancelAllLookups（组件卸载）不产生错误框（否则「关掉表单」会闪一次失败）',
+        r54.error === undefined && r54.canceled === true, r54);
+
+      // 恢复全局 fetch（避免影响后续测试组）
+      delete globalThis.fetch;
+    }
+
+    // ---------- ⑫ 上下文 Provider：指纹同源（配置变更必须触发子组件重取） ----------
+    {
+      const { computeApisFingerprint, apisFingerprint } = await import(
+        '../src/components/FormRenderer/CustomerLookupContext.tsx'
+      );
+      const a1 = [{ id: 'a', endpoint: 'https://x.test/c' }];
+      const a2 = [{ id: 'a', endpoint: 'https://y.test/c' }];
+      check('F54 ★★★ 接口注册表指纹随内容变化（改地址必须让子组件感知）',
+        computeApisFingerprint(a1) !== computeApisFingerprint(a2), null);
+      check('F54 ★★ 同样的内容指纹相同（不因对象重建而抖动重取）',
+        computeApisFingerprint(a1) === computeApisFingerprint([{ id: 'a', endpoint: 'https://x.test/c' }]), null);
+      check('F54 ★★★ 字段级指纹含 apiId（切接口必须重取，否则仍用旧结果）',
+        apisFingerprint(a1, 'a') !== apisFingerprint(a1, 'b'), null);
+      check('F54 ★★ 空注册表指纹稳定（未配置时不致无限重渲染）',
+        computeApisFingerprint([]) === computeApisFingerprint(null) &&
+          computeApisFingerprint([]) === computeApisFingerprint(undefined), null);
+    }
+
+    // ---------- ⑫b 端到端渲染：Provider 供注册表 → 输入器真的渲染出选择控件 ----------
+    // 🔴 纯函数对了不等于渲染对了。必须真渲染一次，验证「配置端登记的接口 → 渲染层接到」。
+    {
+      const React54 = (await import('react')).default;
+      const { renderToStaticMarkup } = await import('react-dom/server.browser');
+      const { CustomerLookupProvider } = await import(
+        '../src/components/FormRenderer/CustomerLookupContext.tsx'
+      );
+      const { CustomerLookupInput } = await import(
+        '../src/components/FormRenderer/CustomerLookupInput.tsx'
+      );
+
+      const apisE2E = [{ id: 'e2e', name: '企业库', endpoint: 'http://127.0.0.1:8899/api/company', resultPath: 'result.items' }];
+      const fieldOn = {
+        fieldId: 'f_co', fieldName: '客户名称', fieldType: FieldType.Text,
+        visible: true, required: false, customerLookup: { enabled: true, apiId: 'e2e' },
+      };
+      /** 静态渲染（不执行 effect → 天然零请求，正好验证「发请求只发生在交互后」） */
+      const render54 = (field, apis) =>
+        renderToStaticMarkup(
+          React54.createElement(
+            CustomerLookupProvider,
+            { apis },
+            React54.createElement(CustomerLookupInput, {
+              field, value: undefined, onChange: () => {},
+            })
+          )
+        );
+
+      const htmlOn = render54(fieldOn, apisE2E);
+      check('F54 ★★★★ 端到端：开启客户档案录入 → 真的渲染出 Semi 选择控件（不是普通文本框）',
+        /semi-select/.test(htmlOn), { len: htmlOn.length });
+      check('F54 ★★★ 端到端：选择控件占位文案说明「从候选选择规范全称」',
+        /搜索|公司名|企业库|候选/.test(htmlOn), null);
+
+      // ★ 配置损坏（apiId 失配）→ 必须报错，绝不静默退回文本框
+      const htmlBroken = render54({ ...fieldOn, customerLookup: { enabled: true, apiId: 'gone' } }, apisE2E);
+      check('F54 ★★★★ 端到端：apiId 失配 → 渲染错误框（**绝不静默退回普通文本框**，否则手打录入开始积累脏数据）',
+        /不会自动改用其它接口/.test(htmlBroken) && !/semi-select/.test(htmlBroken), null);
+
+      // 未开启 → 不渲染（零破坏，普通文本字段行为不变）
+      const htmlOff = render54(
+        { fieldId: 'x', fieldName: '备注', fieldType: FieldType.Text, visible: true, required: false },
+        apisE2E
+      );
+      check('F54 ★★★★ 端到端：未开启的文本字段 → 本控件不渲染（零破坏，普通字段不受影响）',
+        htmlOff === '', { len: htmlOff.length });
+
+      // 预览态 → 零请求提示（与其他数据驱动控件一致）
+      const htmlPreview = renderToStaticMarkup(
+        React54.createElement(
+          CustomerLookupProvider,
+          { apis: apisE2E },
+          React54.createElement(CustomerLookupInput, {
+            field: fieldOn, value: undefined, onChange: () => {}, preview: true,
+          })
+        )
+      );
+      check('F54 ★★★ 端到端：预览态不加载数据（零请求，与其它数据驱动控件一致）',
+        /预览模式不加载数据/.test(htmlPreview), null);
+
+      // 注册表为空 → 入口仍在但明确提示先登记接口（不静默消失）
+      const htmlNoApi = render54(fieldOn, []);
+      check('F54 ★★★ 端到端：注册表为空 → 不渲染空白下拉，而是走「未配置」提示',
+        !/semi-select/.test(htmlNoApi) || /尚未配置|联系表单配置者/.test(htmlNoApi), { len: htmlNoApi.length });
+
+      // 与 FieldRenderer 串起来：开启的字段经真实分流点后仍得到本控件
+      const { FieldRenderer: FR54 } = await import('../src/components/FormRenderer/FieldRenderer.tsx');
+      const htmlViaRenderer = renderToStaticMarkup(
+        React54.createElement(
+          CustomerLookupProvider,
+          { apis: apisE2E },
+          React54.createElement(FR54, {
+            field: { ...fieldOn, fieldType: undefined }, // ★ 类型缺失：验证分流不依赖 fieldType
+            tableId: 'tblE2E54', value: undefined, onChange: () => {}, formValues: {},
+          })
+        )
+      );
+      check('F54 ★★★★ 端到端：经 FieldRenderer 分流后仍得到客户档案控件（且**类型缺失时也成立**，分流不依赖 fieldType）',
+        /semi-select/.test(htmlViaRenderer), { len: htmlViaRenderer.length });
+    }
+
+    // ---------- ⑬ 持久化往返：customerLookup + customerApis 写入 ≡ 读回 ----------
+    {
+      const form54 = {
+        id: 'f54',
+        version: '1.0.0',
+        formTitle: '客户档案测试',
+        mainTable: {
+          tableId: 'tblMain54',
+          tableName: '客户线索',
+          sectionName: '客户线索',
+          fields: [
+            {
+              fieldId: 'f_company',
+              fieldName: '客户名称',
+              fieldType: FieldType.Text,
+              visible: true,
+              required: false,
+              unique: { enabled: true }, // ★ 用户明确要求「保留唯一性校验功能」——两者并存
+              customerLookup: { enabled: true, apiId: 'api-a', minChars: 3, allowFreeText: false, noMatchHint: '请用更完整的名称' },
+            },
+            { fieldId: 'f_plain', fieldName: '备注', fieldType: FieldType.Text, visible: true, required: false },
+          ],
+        },
+        subTables: [
+          {
+            tableId: 'tblSub54',
+            tableName: '联系人',
+            fields: [
+              {
+                fieldId: 'f_sub_company',
+                fieldName: '所属客户',
+                fieldType: FieldType.Text,
+                visible: true,
+                required: false,
+                customerLookup: { enabled: true, apiId: 'api-b' },
+              },
+            ],
+          },
+        ],
+        conditionalRules: [],
+      };
+      const data54 = {
+        defaultFormId: 'f54',
+        forms: [form54],
+        customerApis: [
+          {
+            id: 'api-a',
+            name: 'A 单位企业库',
+            endpoint: 'https://a54.test/company',
+            method: 'GET',
+            keywordParam: 'keyword',
+            extraParams: [{ key: 'type', value: 'company' }],
+            headers: [{ key: 'Authorization', value: 'Bearer secret-token' }],
+            resultPath: 'result.items',
+            nameField: 'name',
+            codeField: 'creditCode',
+            timeoutMs: 6000,
+          },
+          { id: 'api-b', name: 'B 单位企业库', endpoint: 'https://b54.test/company' },
+        ],
+      };
+
+      const thin54 = JSON.parse(JSON.stringify(serializeConfig(data54)));
+
+      // 字段级：customerLookup 必须落盘（漏登记 → 保存成功、刷新后功能消失）
+      const thinMain54 = thin54.forms[0].mainTable.fields.find((f) => f.fieldId === 'f_company');
+      check('F54 ★★★★ 字段级 customerLookup 已落盘（漏登记 KEEP_FIELDS → 保存成功但刷新后失效）',
+        thinMain54?.customerLookup?.enabled === true && thinMain54?.customerLookup?.apiId === 'api-a', thinMain54);
+      check('F54 ★★★ 唯一性校验与客户档案录入**同时落盘**（用户要求保留唯一性，二者不互斥）',
+        thinMain54?.unique?.enabled === true && thinMain54?.customerLookup?.enabled === true, thinMain54);
+      check('F54 ★★ 未配置的字段不落盘该键（不占字节）',
+        thin54.forms[0].mainTable.fields.find((f) => f.fieldId === 'f_plain')?.customerLookup === undefined, null);
+      const thinSub54 = thin54.forms[0].subTables[0].fields.find((f) => f.fieldId === 'f_sub_company');
+      check('F54 ★★★ 子表字段的 customerLookup 也落盘（两处都要登记，漏一处即静默失效）',
+        thinSub54?.customerLookup?.enabled === true && thinSub54?.customerLookup?.apiId === 'api-b', thinSub54);
+
+      // 表单级：接口注册表必须落盘（地址 + 请求头，否则所有字段全失配）
+      check('F54 ★★★★ 表单级接口注册表已落盘（否则刷新后 resolveCustomerApi 全部失配 → broken）',
+        Array.isArray(thin54.customerApis) && thin54.customerApis.length === 2 &&
+          thin54.customerApis[0].endpoint === 'https://a54.test/company', thin54.customerApis);
+      check('F54 ★★★ 接口的请求头（代理鉴权 token）完整落盘',
+        thin54.customerApis?.[0]?.headers?.[0]?.value === 'Bearer secret-token', thin54.customerApis?.[0]?.headers);
+      check('F54 ★★★ 接口的 extraParams / resultPath / nameField / codeField 完整落盘',
+        thin54.customerApis?.[0]?.extraParams?.[0]?.value === 'company' &&
+          thin54.customerApis?.[0]?.resultPath === 'result.items' &&
+          thin54.customerApis?.[0]?.nameField === 'name' &&
+          thin54.customerApis?.[0]?.codeField === 'creditCode', thin54.customerApis?.[0]);
+
+      // hydrate：往返后必须完整还原
+      const metaBase54 = {
+        getTableById: async () => ({
+          getFieldMetaList: async () => [
+            { id: 'f_company', name: '客户名称', type: FieldType.Text, property: {} },
+            { id: 'f_plain', name: '备注', type: FieldType.Text, property: {} },
+          ],
+        }),
+        getTableMetaList: async () => [{ id: 'tblMain54', name: '客户线索' }],
+      };
+      selectBaseForTest({ base: metaBase54 });
+      const hydro54 = await hydrateConfig(JSON.parse(JSON.stringify(thin54)));
+      selectBaseForTest(null);
+
+      const hMain54 = hydro54.forms[0].mainTable.fields.find((f) => f.fieldId === 'f_company');
+      check('F54 ★★★★ 往返后字段级 customerLookup 完整还原（写入 ≡ 读回）',
+        hMain54?.customerLookup?.enabled === true &&
+          hMain54?.customerLookup?.apiId === 'api-a' &&
+          hMain54?.customerLookup?.minChars === 3 &&
+          hMain54?.customerLookup?.noMatchHint === '请用更完整的名称', hMain54?.customerLookup);
+      check('F54 ★★★ 往返后唯一性校验同样在（两条链路互不干扰）', hMain54?.unique?.enabled === true, null);
+      check('F54 ★★★★ 往返后表单级接口注册表完整还原',
+        Array.isArray(hydro54.customerApis) && hydro54.customerApis.length === 2 &&
+          hydro54.customerApis[0].endpoint === 'https://a54.test/company' &&
+          hydro54.customerApis[0].headers?.[0]?.value === 'Bearer secret-token', hydro54.customerApis);
+      check('F54 ★★★★ 还原后 hasCustomerLookup 为真（渲染层真的会切到客户档案通道）',
+        hasCustomerLookup(hMain54) === true, null);
+      check('F54 ★★★★ 还原后 resolveCustomerApi 能解析到接口（端到端链路闭合，不落 broken）',
+        (() => {
+          const r = resolveCustomerApi(hydro54.customerApis, hMain54?.customerLookup?.apiId);
+          return r.api?.id === 'api-a' && r.broken === false;
+        })(), null);
+
+      // 体积：新增配置项必须被构成分析统计（否则体积条与实际不符 → 用户不再信任该数字）
+      const size54 = analyzeConfigSize(data54);
+      check('F54 ★★★ 构成分析覆盖接口注册表（apiRegistry 归因项存在）',
+        size54.items.some((it) => it.key === 'apiRegistry' && it.count >= 2), size54.items.map((i) => i.key));
+      check('F54 ★★★★ 构成分析 total 与实际字节数同源（不能自己 stringify 另算一套）',
+        size54.total === measureConfigSize(serializeConfig(data54)).bytes,
+        { total: size54.total, measured: measureConfigSize(serializeConfig(data54)).bytes });
+      check('F54 ★★★ 配置体积仍在 10240 字节硬上限内（本用例）',
+        judgeConfigSize(serializeConfig(data54)) !== 'overflow', null);
+    }
+
+    // ---------- ⑭ 结构性保障：连线上真实渲染 / 配置 / 收集链路 ----------
+    {
+      const strip54 = (src) => src.replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/(^|\s)\/\/[^\n]*/g, '$1');
+      const read54 = async (rel) => strip54(await fsp54.readFile(new URL(rel, import.meta.url), 'utf8'));
+
+      // ① 渲染分流点必须在 switch 之前（同 optionRef / formRef 的根因与修法）
+      const fr54 = await read54('../src/components/FormRenderer/FieldRenderer.tsx');
+      const idxLookup54 = fr54.indexOf('if (hasCustomerLookup(field))');
+      const idxSwitch54 = fr54.indexOf('switch (field.fieldType)');
+      check('F54 ★★★★ 客户档案录入的分流点在 `switch (field.fieldType)` **之前**（写到之后 = 类型缺失时退化成文本框）',
+        idxLookup54 > -1 && idxSwitch54 > -1 && idxLookup54 < idxSwitch54, { idxLookup54, idxSwitch54 });
+      check('F54 ★★★ 分流判定走纯函数 hasCustomerLookup（不内联判 fieldType，与配置端同源）',
+        /hasCustomerLookup\(field\)/.test(fr54), null);
+      check('F54 ★★★ 渲染层真的渲染了 CustomerLookupInput（不是只加了 import）',
+        /<CustomerLookupInput/.test(fr54), null);
+      // 反向：switch 内不得再重复实现客户档案分支（两处实现必漂移）
+      check('F54 ★★★ switch 内不再重复实现客户档案分流（单一实现，防漂移）',
+        !/customerLookup/.test(fr54.slice(idxSwitch54)), null);
+
+      // ② FieldRenderer 不得自行发起请求（请求只能落在 services/customerApi.ts 一处）
+      check('F54 ★★★★ FieldRenderer 内不出现 fetch（请求集中在请求层，避免策略各写一套）',
+        !/\bfetch\(/.test(fr54), null);
+
+      // ③ 全仓 fetch 只允许出现在 customerApi.ts 一处
+      const svc54 = await read54('../src/services/customerApi.ts');
+      check('F54 ★★★★ 请求层确实承载 fetch（唯一允许的网络出口）',
+        /\bfetch\(/.test(svc54), null);
+      let stray54 = 0;
+      for (const d of ['components', 'hooks', 'utils']) {
+        const walk54 = async (dir) => {
+          const ents = await fsp54.readdir(new URL(`../src/${dir}`, import.meta.url), { withFileTypes: true });
+          for (const e of ents) {
+            const rel = `../src/${dir}/${e.name}`;
+            if (e.isDirectory()) await walk54(`${dir}/${e.name}`);
+            else if (/\.(ts|tsx)$/.test(e.name)) {
+              const s = strip54(await fsp54.readFile(new URL(rel, import.meta.url), 'utf8'));
+              if (/\bfetch\(/.test(s) || /\bnew XMLHttpRequest\b/.test(s) || /from ['"]axios['"]/.test(s)) stray54++;
+            }
+          }
+        };
+        await walk54(d);
+      }
+      check('F54 ★★★★ src/{components,hooks,utils} 内零 fetch / 零 XHR / 零 axios（纯前端边界不可破）',
+        stray54 === 0, { stray: stray54 });
+
+      // ④ 持久化登记四处齐全（漏一处即静默失效，本项目踩过多次）
+      const sizeSrc54 = await read54('../src/services/configSize.ts');
+      check('F54 ★★★★ customerLookup 已登记 KEEP_FIELDS（否则保存时被瘦身剥离）',
+        /'customerLookup'/.test(sizeSrc54), null);
+      check('F54 ★★★★ customerLookup 已在 untrimField 里还原（剥离必须与还原成对）',
+        /customerLookup:\s*stub\.customerLookup/.test(sizeSrc54), null);
+      check('F54 ★★★★ stripOptionRefs 里主表与子表两处都清 customerLookup（计数量断言，防只改一处）',
+        (sizeSrc54.match(/fd\.customerLookup\s*=\s*undefined/g) ?? []).length >= 2, null);
+      check('F54 ★★★★ 表单级接口注册表已接入 serializeConfig（否则配置根本存不下来）',
+        /serializeCustomerApis/.test(sizeSrc54), null);
+      check('F54 ★★★★ 表单级接口注册表已接入 hydrateConfig（存得下还要读得回）',
+        /hydrateCustomerApis/.test(sizeSrc54), null);
+
+      // ⑤ 配置端入口
+      const fcl54 = await read54('../src/components/ConfigPanel/FieldConfigList.tsx');
+      check('F54 ★★★ 配置端有「客户档案录入」入口且走 canConfigCustomerLookup 守门',
+        /canConfigCustomerLookup\(f\)/.test(fcl54), null);
+      check('F54 ★★ 配置端入口按钮已挂载编辑器（不是只加了按钮）',
+        /CustomerLookupEditor/.test(fcl54), null);
+      const cp54 = await read54('../src/components/ConfigPanel/index.tsx');
+      check('F54 ★★★ 配置面板有表单级「客户档案录入接口」区块',
+        /CustomerApiEditor/.test(cp54), null);
+      check('F54 ★★★ 接口注册表下传到主表与子表两处 FieldConfigList（漏一处子表就配不了）',
+        (cp54.match(/customerApis=\{draft\.customerApis/g) ?? []).length >= 2, null);
+      const sub54 = await read54('../src/components/ConfigPanel/SubTableConfig.tsx');
+      check('F54 ★★★ 子表配置组件透传 customerApis（否则子表字段无法选接口）',
+        /customerApis/.test(sub54), null);
+
+      // ⑥ 接口编辑器必须有「测试连接」（配置者改完要能立刻验证）
+      const cae54 = await read54('../src/components/ConfigPanel/CustomerApiEditor.tsx');
+      check('F54 ★★★ 接口编辑器提供「测试连接」（配置者不必靠填写者试错）',
+        /测试连接/.test(cae54), null);
+      /**
+       * ★ 中转模式提示必须出现在 Anycross 分支里（2026-07-12 新增）。
+       *
+       * 🔴 为什么这两条都要**锚点切片**：`injectUpstreamAuth` 与
+       *   `Access-Control-Allow-Origin` 在文件里都可能出现多处（说明段落本身也提），
+       *   裸正则只证明「文件里有」，不证明「就在 Anycross 提示块里」。
+       *   切片到 `isAnycrossEndpoint(api.endpoint) &&` 之后的 2000 字符再判。
+       */
+      const acBlock54 = (() => {
+        const at = cae54.indexOf('isAnycrossEndpoint(api.endpoint) &&');
+        return at >= 0 ? cae54.slice(at, at + 2000) : '';
+      })();
+      check('F54ac ★★★ Anycross 提示里给出**中转模式**这条出路（集成平台暂时改不了响应头时可用）',
+        /中转/.test(acBlock54) && /proxy\.config\.json/.test(acBlock54), null);
+      check('F54ac ★★★★ 中转配置示例必须写明 `injectUpstreamAuth` 为 false（Anycross 无需鉴权，开着会被 500 卡住）',
+        /injectUpstreamAuth/.test(acBlock54) && /"injectUpstreamAuth":false/.test(
+          acBlock54.replace(/\s+/g, '')
+        ), null);
+      check('F54ac ★★★ 提示里点明「两条出路」且推荐的是补响应头（不是让用户默认去建代理）',
+        /两条出路/.test(acBlock54) && /推荐/.test(acBlock54), null);
+      check('F54 ★★★ 接口编辑器提示凭证的两种口径（代理自持 / 透传，别误导用户把企业库密钥写前端）',
+        /代理自持|受限 token/.test(cae54), null);
+      check('F54 ★★ 接口编辑器有「填入天眼查预设」（816 的 5 项参数不必手抄）',
+        /填入天眼查（自建代理）/.test(cae54), null);
+      /**
+       * ★★ Anycross 预设的**调用形态**断言（2026-12-07 新增）。
+       * 🔴 必须写调用形态：`anycrossTianyanchaPreset` 这个名字在 import 行就已出现，
+       *   裸词断言恒绿（本项目最高频的假绿坑）。要确认的是「按钮真的调了它」且「真的写回了关键字段」。
+       */
+      /**
+       * ★★ 按钮与其回调的**绑定**判定（本组通用，2026-12-07 新增）。
+       *
+       * 🔴 为什么不能直接 `/文案/.test(src)`：实测该文案在字段弹窗里出现**两处**
+       *   ——按钮一处、下方说明段落的「点上方『填入天眼查（Anycross）』」一处。
+       *   删掉按钮后裸正则**仍然匹配**（段落还在），得到 0 红的**假绿**（已实测复现）。
+       *   正解：从「按钮绑定回调」的那一处往后切一小段，确认**文案就在这段里** ——
+       *   按钮文案被删、或回调不再调用预设函数，两种真实缺陷都会被抓到。
+       */
+      function labelNearAnchor(src, anchor, label) {
+        const i = src.indexOf(anchor);
+        if (i < 0) return false;
+        return src.slice(i, i + 1200).includes(label);
+      }
+      check('F54ac ★★★★★ 接口编辑器有「填入天眼查（Anycross）」且**真的调用**预设函数',
+        labelNearAnchor(cae54, 'anycrossTianyanchaPreset()', '填入天眼查（Anycross）'), null);
+      /**
+       * 🔴🔴 2026-12-07 断言**整体反转**：搜索预设**不再**写回 dupCheck。
+       *
+       *   用户原话：「天眼查搜索无法『兼做客户是否已存在判重』。」
+       *   旧断言锁死「按钮必须写回 endpoint/keywordParam/**dupCheck** 三样」，
+       *   而写回的那份 `error_code + falsy` 契约语义是「搜不到 ⇒ 重复」——**错的**。
+       *   ⇒ 现在锁死「写回 endpoint + keywordParam + 清鉴权头」，
+       *     并**显式禁止**该按钮段内出现 `dupCheck`（防止有人又加回去）。
+       */
+      check('F54ac ★★★★★ 接口卡点 Anycross **搜索**预设时写回 endpoint / keywordParam（**不写 dupCheck**）',
+        (() => {
+          // 在按钮的 onClick 块内切片，确认关键字段被写回
+          const i = cae54.indexOf('anycrossTianyanchaPreset()');
+          if (i < 0) return false;
+          const j = cae54.indexOf('</Button>', i);
+          const seg = j > i ? cae54.slice(i, j) : cae54.slice(i, i + 900);
+          return /endpoint:\s*p\.endpoint/.test(seg) && /keywordParam:\s*p\.keywordParam/.test(seg) &&
+            /writeAuthCredential\(/.test(seg) && !/dupCheck/.test(seg);
+        })(), null);
+
+      // ⑥b ★ 字段配置弹窗**只选不改**（2026-12-07 合并唯一入口）
+      //
+      // 🔴 需求原话：「字段处配置『启用客户档案录入』和配置页下方『客户档案录入接口』
+      //   处有何区别？能否只保留一处配置接口入口，避免产生歧义。」
+      //   → 登记入口唯一 = 配置面板「05 客户档案录入接口」（`CustomerApiEditor`）。
+      //   字段弹窗里**不再**内联地址/凭证/预设按钮/回写注册表，只「选接口 + 指引」。
+      const cle54 = await read54('../src/components/ConfigPanel/CustomerLookupEditor.tsx');
+      /**
+       * 🔴🔴 2026-12-07 合并唯一入口：本组断言**整体反转**。
+       *
+       *   合并前这些断言锁死「字段弹窗内联了接口地址/鉴权/预设按钮/回写注册表」；
+       *   合并后这些能力**全部搬到唯一入口**（配置面板 05 区块 `CustomerApiEditor`），
+       *   字段弹窗里再出现它们就是**第二入口复活** —— 断言必须转为「违规清单为空」。
+       *
+       * ⚠️ 全部用**调用形态 + 逐处扫描**，不用裸词：
+       *   裸词在 import 行就已出现，把功能整段删掉照样绿（本项目最高频的假绿坑）。
+       */
+      check('F54 ★★★★★ 字段弹窗**不再**内联接口地址填写位（已收敛到 05 区块）',
+        !/接口地址（填你的自建代理地址）/.test(cle54) && !/placeholder="https:\/\/your-proxy/.test(cle54), null);
+      check('F54 ★★★★★ 字段弹窗**不再**内联鉴权凭证填写位（凭证只在 05 区块登记）',
+        !/鉴权凭证/.test(cle54) && !/readAuthCredential\(apiDraft\.headers\)/.test(cle54), null);
+      check('F54 ★★★★ 字段弹窗**不再**调用任何接口预设函数（天眼查/Anycross/判重库三个）',
+        (() => {
+          const offenders = ['applyTianyanchaPreset', 'applyAnycrossPreset', 'applyDupLibraryPreset']
+            .filter((fn) => cle54.includes(fn));
+          return offenders.length === 0;
+        })(), null);
+      check('F54 ★★★★ 字段弹窗**不再**把接口写回注册表（onSaveApis 彻底移除，避免双写覆盖）',
+        !/onSaveApis/.test(cle54), null);
+      check('F54 ★★★★ 字段弹窗的「尚未登记接口」提示**指向唯一入口**（可操作指引，不是「暂无数据」）',
+        /请先到配置面板的「05 客户档案录入接口」区块登记/.test(cle54), null);
+      check('F54 ★★★ 字段弹窗对**判重契约不全**的指引也指向 05 区块（保持一致，不让用户满处找）',
+        // 锚点切片：文案必须落在 isDupContractReady 分支附近，避免别处巧合命中
+        labelNearAnchor(cle54, 'isDupContractReady(effDupApi', '05 客户档案录入接口', 900), null);
+      // 唯一入口的反向锁死：登记能力必须**仍在** 05 区块（删干净了才算真合并不丢功能）
+      check('F54 ★★★★★ 唯一入口 05 区块仍完整保留三种预设按钮（合并后能力不缩水）',
+        (() => {
+          const offenders = ['anycrossDupLibraryPreset()', 'anycrossTianyanchaPreset()', 'tianyanchaPreset()']
+            .filter((fn) => !cae54.includes(fn));
+          return offenders.length === 0;
+        })(), null);
+      check('F54 ★★★★★ 唯一入口 05 区块仍有「测试连接」与「测试判重」（合并后验证手段不缩水）',
+        /测试连接/.test(cae54) && /测试判重/.test(cae54), null);
+      check('F54 ★★★★ FieldConfigList **不再**接线 onSaveApis（死通路必须删净，留着就是第二入口）',
+        !/onSaveApis/.test(fcl54), null);
+      check('F54 ★★★★ 配置面板与子表**不再**下传 onChangeCustomerApis（死通路必须删净）',
+        !/onChangeCustomerApis/.test(cp54) && !/onChangeCustomerApis/.test(sub54), null);
+
+      // ⑦ 渲染输入器：防脏数据的判定必须接上（不是只渲染个下拉）
+      const cli54 = await read54('../src/components/FormRenderer/CustomerLookupInput.tsx');
+      /**
+       * 🔴 这条断言必须用**调用形态**（`judgeLookupValue({`）而不是裸词 `judgeLookupValue`：
+       *   后者在 import 语句里就已出现 —— 把真正的调用整段删掉，
+       *   「出现过一次」型的正则照样绿（本项目反复踩过的假绿坑）。
+       */
+      check('F54 ★★★★ 输入器**真实调用** judgeLookupValue 做防脏数据判定（需求的核心目的）',
+        /judgeLookupValue\(\{/.test(cli54), null);
+      check('F54 ★★★★ 输入器把判定结果接进失焦分支（不是算了不用）',
+        /if \(!judge\.accepted\)/.test(cli54) && /judge\.reason === 'confirmed'/.test(cli54), null);
+      check('F54 ★★★ 未确认时必须清空值并提示（这是「防止脏数据入库」的实际落点）',
+        /setUnconfirmedNotice\(true\)/.test(cli54) && /emit\(''\)/.test(cli54), null);
+      check('F54 ★★★ 输入器有防抖（每敲一字就打接口会烧企业库配额）',
+        /DEBOUNCE_MS/.test(cli54) && /setTimeout/.test(cli54), null);
+      check('F54 ★★★ 输入器丢弃过期响应（请求代际 seq 防竞态，否则慢响应会覆盖新结果）',
+        /seqRef/.test(cli54) && /seq !== seqRef\.current/.test(cli54), null);
+      check('F54 ★★★ 输入器用 confirmedRef 快照判定（候选清空后不误清合法值）',
+        /confirmedRef/.test(cli54), null);
+      check('F54 ★★★ 输入器在 unmount / 关键字变化时取消在途请求',
+        /abortRef\.current\?\.abort\(\)/.test(cli54), null);
+      check('F54 ★★★★ 注册表为空（no-apis）时不得渲染空下拉，必须给出可操作提示（填表人应知道找谁）',
+        /apiResolution\.reason === 'no-apis'/.test(cli54), null);
+      check('F54 ★★★★ apiId 失配时报错而非静默退回文本框（防止手打录入开始积累脏数据）',
+        /if \(apiResolution\.broken\)/.test(cli54), null);
+
+      // ⑧ 渲染层 Provider 包裹（否则 useCustomerApis 拿不到注册表 → 静默不可用）
+      // 🔴 一个 Provider 同时包住主表与子表（二者共用同一份注册表，不必各包一个）。
+      //    断言必须是「Provider 内部**同时**包含主表与子表渲染」，
+      //    只断言「出现 Provider」会漏掉「只包了主表、子表在 Provider 之外」的缺陷。
+      const fri54 = await read54('../src/components/FormRenderer/index.tsx');
+      check('F54 ★★★ FormRenderer 用 CustomerLookupProvider 包裹（恰好一处，主表与子表共用同一注册表）',
+        (fri54.match(/<CustomerLookupProvider/g) ?? []).length === 1 &&
+          (fri54.match(/<\/CustomerLookupProvider>/g) ?? []).length === 1, null);
+      check('F54 ★★★★ Provider 内部**同时**渲染主表与子表（只包主表会让子表字段的客户档案通道失效）',
+        (() => {
+          const s = fri54.indexOf('<CustomerLookupProvider');
+          const e = fri54.indexOf('</CustomerLookupProvider>');
+          if (s < 0 || e < 0 || e < s) return false;
+          const inner = fri54.slice(s, e);
+          return /<MainForm/.test(inner) && /<SubForm/.test(inner);
+        })(), null);
+
+      // ⑨ dataConditions 不得收集 customerLookup 的表 id（它不引用任何表）
+      const dc54 = await read54('../src/utils/dataConditions.ts');
+      check('F54 ★★★★ customerLookup 不往 dataConditions 塞表 id（它不引用表；塞进去会被宿主丢弃连带授权）',
+        /customerLookup/.test(dc54) && !/customerLookup\?\.\s*tableId/.test(dc54), null);
+
+      // ⑩ 纯逻辑模块零 SDK 依赖（Node 测试与体积双重要求）
+      const clSrc54 = await read54('../src/utils/customerLookup.ts');
+      check('F54 ★★★★ customerLookup.ts 零 import（不引入 SDK / types，保证 Node 侧可测）',
+        !/^\s*import\s/m.test(clSrc54), null);
+      check('F54 ★★ customerLookup.ts 不出现 fetch（纯逻辑层不发起请求）',
+        !/\bfetch\(/.test(clSrc54), null);
+
+      // ═══════════════════════════════════════════════════════════════════
+      // ⑪ 关键字公式（对齐飞书原生「发送 HTTP 请求」的「参数值 = 字段引用」）
+      //    2026-12-04 新增。全部**真实调用纯函数**，不靠源码正则证明行为。
+      // ═══════════════════════════════════════════════════════════════════
+      const kf = await import('../src/utils/keywordFormula.ts');
+
+      // ——— 解析 ———
+      const p1 = kf.parseFormula('{{f_a}}');
+      check('F54 ★★★★ parseFormula: 单个字段引用解析为一个 ref 片段',
+        p1.length === 1 && p1[0].kind === 'ref' && p1[0].fieldId === 'f_a', p1);
+
+      const p2 = kf.parseFormula('前缀{{f_a}}后缀');
+      check('F54 ★★★★ parseFormula: 「前缀{{id}}后缀」= 文本+引用+文本 三段（拼接语义）',
+        p2.length === 3 && p2[0].kind === 'text' && p2[0].text === '前缀' &&
+          p2[1].kind === 'ref' && p2[2].kind === 'text' && p2[2].text === '后缀', p2);
+
+      const p3 = kf.parseFormula('{{f_a');
+      check('F54 ★★★★ parseFormula: 未闭合的 {{ 当字面文本（配置过程中逐字输入不应闪红）',
+        p3.length === 1 && p3[0].kind === 'text' && p3[0].text === '{{f_a', p3);
+
+      const p4 = kf.parseFormula('{{  }}');
+      check('F54 ★★ parseFormula: 空占位 {{}} 当字面文本（避免生成「引用空字段」这种无法解释的东西）',
+        p4.length === 1 && p4[0].kind === 'text', p4);
+
+      check('F54 ★★★ hasFieldRef 只看有没有 ref 片段',
+        kf.hasFieldRef('{{f_a}}') === true && kf.hasFieldRef('常量') === false &&
+          kf.hasFieldRef('') === false, null);
+
+      // ——— 求值 ———
+      const ev1 = kf.evalFormula('{{f_a}}', { f_a: '阿里巴巴' }, { selfFieldId: 'f_self' });
+      check('F54 ★★★★ evalFormula: 引用按 fieldId 精确取值',
+        ev1.value === '阿里巴巴' && ev1.problems.length === 0, ev1);
+
+      const ev2 = kf.evalFormula('{{客户名称}}', { f_a: '腾讯' }, { fieldNameToId: { 客户名称: 'f_a' } });
+      check('F54 ★★★★ evalFormula: 允许按字段名写引用（用户看到的是字段名，不该逼他记 32 位 id）',
+        ev2.value === '腾讯' && ev2.problems.length === 0, ev2);
+
+      const ev3 = kf.evalFormula('', { f_self: '本字段输入的值' }, { selfFieldId: 'f_self' });
+      check('F54 ★★★★ evalFormula: **空公式回落到本字段输入值**（存量配置升级后不得集体失效）',
+        ev3.value === '本字段输入的值', ev3);
+
+      const ev4 = kf.evalFormula('', { f_a: 'x' }, { selfFieldId: undefined });
+      check('F54 ★★ evalFormula: 空公式且无 selfFieldId → 空串（不抛错）',
+        ev4.value === '' && ev4.problems.length === 0, ev4);
+
+      const ev5 = kf.evalFormula('{{f_missing}}', { f_a: 'x' });
+      check('F54 ★★★★ evalFormula: 引用不存在 → **记入 problems 而不是静默当空串**',
+        ev5.value === '' && ev5.problems.length === 1 && /未解析/.test(ev5.problems[0]), ev5);
+
+      const ev6 = kf.evalFormula('{{f_a}}-{{f_b}}', { f_a: '甲', f_b: '乙' });
+      check('F54 ★★★ evalFormula: 多引用拼接（纯函数，用到的就是这两个字段）',
+        ev6.value === '甲-乙', ev6);
+
+      const ev7 = kf.evalFormula('常量abc', { f_a: 'x' }, { selfFieldId: 'f_self' });
+      check('F54 ★★★★ evalFormula: 纯常量模板 → 用常量，**不回落到本字段值**（用户明确写了常量就该用常量）',
+        ev7.value === '常量abc', ev7);
+
+      const ev8 = kf.evalFormula('{{f_opts}}', { f_opts: [{ name: 'A' }, { name: 'B' }] });
+      check('F54 ★★★ evalFormula: 选项/人员类结构值取可读名拼接，JSON 不进关键字',
+        ev8.value === 'A, B' && !/[{}]/.test(ev8.value), ev8);
+
+      // ——— 拦截判定 ———
+      const j1 = kf.judgeFormulaUsable({ value: 'abc', problems: [] });
+      check('F54 ★★ judgeFormulaUsable: 有值且无问题 → usable',
+        j1.usable === true && j1.reason === 'ok', j1);
+      const j2 = kf.judgeFormulaUsable({ value: '', problems: ['引用「x」未解析'] });
+      check('F54 ★★★★ judgeFormulaUsable: 有未解析引用 → reason=unresolved（配置坏了，要报错）',
+        j2.usable === false && j2.reason === 'unresolved', j2);
+      const j3 = kf.judgeFormulaUsable({ value: '   ', problems: [] });
+      check('F54 ★★★★ judgeFormulaUsable: 解析成功但值为空 → reason=empty（与「配置坏了」**分开**）',
+        j3.usable === false && j3.reason === 'empty', j3);
+
+      // ——— 来源模式（决定填表时谁来驱动查询）———
+      check('F54 ★★★★ resolveFormulaMode: 未配公式 → typing（用打字内容）',
+        kf.resolveFormulaMode('', 'f_self') === 'typing', null);
+      check('F54 ★★★★ resolveFormulaMode: 公式引用**本字段自己** → typing（等价于不配公式）',
+        kf.resolveFormulaMode('{{f_self}}', 'f_self') === 'typing', null);
+      check('F54 ★★★★ resolveFormulaMode: 公式引用**别的字段** → formula（此时打字不再影响请求参数）',
+        kf.resolveFormulaMode('{{f_other}}', 'f_self') === 'formula', null);
+      check('F54 ★★★ resolveFormulaMode: 纯常量公式 → formula（用户明确写了常量）',
+        kf.resolveFormulaMode('固定关键字', 'f_self') === 'formula', null);
+
+      // ——— 保存期归一化（字段名 → fieldId）———
+      const cand = [
+        { fieldId: 'f_company', label: '客户名称', fieldName: '公司名称' },
+        { fieldId: 'f_short', label: '简称', fieldName: '公司简称' },
+      ];
+      check('F54 ★★★★ normalizeFormulaRefs: 按字段名写的引用在保存时改写成 fieldId（改名后公式不失效）',
+        kf.normalizeFormulaRefs('{{客户名称}}', cand) === '{{f_company}}',
+        kf.normalizeFormulaRefs('{{客户名称}}', cand));
+      check('F54 ★★★ normalizeFormulaRefs: 也认表里的真实列名（fieldName）',
+        kf.normalizeFormulaRefs('{{公司简称}}', cand) === '{{f_short}}', null);
+      check('F54 ★★★ normalizeFormulaRefs: 已是 fieldId 的保持原样（幂等）',
+        kf.normalizeFormulaRefs('{{f_company}}', cand) === '{{f_company}}', null);
+      check('F54 ★★★★ normalizeFormulaRefs: 匹配不到的**原样保留**（绝不静默删掉用户写的东西）',
+        kf.normalizeFormulaRefs('{{客户名称}}{{不存在}}', cand) === '{{f_company}}{{不存在}}', null);
+      check('F54 ★★★ normalizeFormulaRefs: 文本部分原样、拼接结构不变',
+        kf.normalizeFormulaRefs('前缀{{客户名称}}后缀', cand) === '前缀{{f_company}}后缀', null);
+      // 🔴 重名不猜：两个字段都叫「客户名称」时保持原样（猜错会查到另一个字段的值）
+      check('F54 ★★★★ normalizeFormulaRefs: 重名时**不改写**（猜错比不改更糟）',
+        kf.normalizeFormulaRefs('{{重名}}', [
+          { fieldId: 'f_x', label: '重名' },
+          { fieldId: 'f_y', label: '重名' },
+        ]) === '{{重名}}', null);
+
+      // ——— 未解析引用点名（配置页如实警告）———
+      check('F54 ★★★ unresolvedFormulaRefs: 点名不存在的引用（按名字命中不算未解析）',
+        JSON.stringify(kf.unresolvedFormulaRefs('{{客户名称}}{{无}}', cand)) === JSON.stringify(['无']),
+        kf.unresolvedFormulaRefs('{{客户名称}}{{无}}', cand));
+      check('F54 ★★ unresolvedFormulaRefs: 未闭合 {{ 不计入（那是输入中间态）',
+        kf.unresolvedFormulaRefs('{{客户', cand).length === 0, null);
+
+      // ——— 渲染侧接线（源码级，防止「纯函数写好了但没人调用」）———
+      // 🔴 断言必须用**调用形态**而非裸词：`/resolveFormulaMode/.test(src)` 恒绿
+      //    （该词在 import 行就出现了）。必须写 `/resolveFormulaMode\(/`。
+      const cli54b = await read54('../src/components/FormRenderer/CustomerLookupInput.tsx');
+      check('F54 ★★★★ CustomerLookupInput 真调用了 resolveFormulaMode（不是只在 import 行出现）',
+        /resolveFormulaMode\(/.test(cli54b), null);
+      check('F54 ★★★★ CustomerLookupInput 真调用了 evalFormula 与 judgeFormulaUsable',
+        /evalFormula\(/.test(cli54b) && /judgeFormulaUsable\(/.test(cli54b), null);
+      check('F54 ★★★★ CustomerLookupInput 接收 formValues（公式要读「当前这一次填写」的值）',
+        /formValues\?:\s*FormValues/.test(cli54b) && /formValues\s*\?\?\s*\{\}/.test(cli54b), null);
+      check('F54 ★★★★ 公式模式下用户手敲的字记为**临时覆盖**（否则公式值抖动会冲掉他刚打的字）',
+        /setOverrideKw\(kw\)/.test(cli54b), null);
+      // 🔴 公式值变化要撤销覆盖，且必须在**独立** effect 里（与依赖 overrideKw 的 effect 放一起会形成回环）
+      check('F54 ★★★★ 公式值变化时撤销手动覆盖（单向，不与「自动查询」effect 形成回环）',
+        /lastFormulaValueRef/.test(cli54b) && /setOverrideKw\(null\)/.test(cli54b), null);
+      check('F54 ★★★ 公式模式下引用解析失败给出**红色**提示（不能静默变成「查不到」）',
+        /reason === 'unresolved'/.test(cli54b) && /type: 'danger'/.test(cli54b), null);
+
+      // FieldRenderer 必须把 formValues 透传给 CustomerLookupInput
+      // 🔴 计数量断言：写死「>=1」会漏掉「只在某一条分支传了」的情况
+      const fr54b = await read54('../src/components/FormRenderer/FieldRenderer.tsx');
+      check('F54 ★★★★ FieldRenderer 把 formValues 透传给 CustomerLookupInput（漏传 → 公式永远解析不出值）',
+        (() => {
+          const s = fr54b.indexOf('<CustomerLookupInput');
+          if (s < 0) return false;
+          const e = fr54b.indexOf('/>', s);
+          return e > s && /formValues=\{formValues\}/.test(fr54b.slice(s, e));
+        })(), null);
+
+      // ——— 配置侧接线 ———
+      const cle54k = await read54('../src/components/ConfigPanel/CustomerLookupEditor.tsx');
+      check('F54 ★★★★ CustomerLookupEditor 保存时归一化公式（按名字写 → fieldId）',
+        /normalizeFormulaRefs\(/.test(cle54k), null);
+      check('F54 ★★★★ CustomerLookupEditor 空公式不落盘（缺省语义已等价，不占 10240 B 预算）',
+        /formulaOut\s*\?\s*\{\s*keywordFormula/.test(cle54k), null);
+      check('F54 ★★★ CustomerLookupEditor 点选字段插到**光标处**（不是无脑追加末尾）',
+        /selectionStart/.test(cle54k) && /makeFieldRefToken\(/.test(cle54k), null);
+      check('F54 ★★★ CustomerLookupEditor 对不存在的引用当场点名警告',
+        /unresolvedFormulaRefs\(/.test(cle54k), null);
+      check('F54 ★★★★ FieldConfigList 把**本区块**字段清单传给编辑器（只给本区块，杜绝跨区块引用）',
+        /siblingFields=\{fields\}/.test(await read54('../src/components/ConfigPanel/FieldConfigList.tsx')), null);
+
+      // ——— 纯逻辑层级约束 ———
+      const kfSrc = await read54('../src/utils/keywordFormula.ts');
+      check('F54 ★★★★ keywordFormula.ts 零 import（Node 侧可直接测、不拖 SDK 进包）',
+        !/^\s*import\s/m.test(kfSrc), null);
+      check('F54 ★★★★ keywordFormula.ts 不 eval、不 new Function（用户写的是数据不是代码）',
+        !/\beval\s*\(/.test(kfSrc) && !/new\s+Function/.test(kfSrc), null);
+    }
+
+    // ---------- ⑮ 客户档案库判重（外部查重，2026-12-04） ----------
+    //   用户原话：「判断客户重复的接口会返回 IsNULL 这个字段，如果返回重复，
+    //   请弹出提示框『此客户已存在』，如果返回不重复则校验通过，可以写入」。
+    //   🔴 本组的核心不是「能判重复」，而是**三分态的边界**：
+    //   「无法判定」必须与「不重复」严格分开，否则一次鉴权失效就会静默放行全部重复客户。
+    {
+      const cl = await import('../src/utils/customerLookup.ts');
+
+      // ——— toTriBool：归一化（判重方向的地基） ———
+      check('F54dp ★★★★ toTriBool: 布尔/数字/字符串三种形态的真值归一',
+        cl.toTriBool(true) === 'true' && cl.toTriBool(1) === 'true' && cl.toTriBool('1') === 'true' &&
+          cl.toTriBool('Y') === 'true' && cl.toTriBool('是') === 'true' && cl.toTriBool('重复') === 'true',
+        [cl.toTriBool(true), cl.toTriBool(1), cl.toTriBool('Y'), cl.toTriBool('是')]);
+
+      check('F54dp ★★★★ toTriBool: 假值归一（含 IsNULL=false / 0 / "否"/"不重复"）',
+        cl.toTriBool(false) === 'false' && cl.toTriBool(0) === 'false' && cl.toTriBool('false') === 'false' &&
+          cl.toTriBool('0') === 'false' && cl.toTriBool('否') === 'false' && cl.toTriBool('不重复') === 'false',
+        [cl.toTriBool(false), cl.toTriBool(0), cl.toTriBool('否'), cl.toTriBool('不重复')]);
+
+      /**
+       * 🔴🔴 本组最重要的一条：「取不到」必须归为 unknown，绝不能塌陷成 false。
+       *   若 `toTriBool(undefined) === 'false'`，配 `duplicateWhen:'falsy'` 就会把**全部**新客户
+       *   判成「已存在」→ 业务当场停摆；配 'truthy' 则全部放行 → 脏数据。
+       *   两种都是灾难，因此这条断言是整组的地基。
+       */
+      check('F54dp ★★★★★ toTriBool: 取不到 / 空串 / NaN → unknown（**绝不塌陷成 false**，否则配错方向就灾难性反向）',
+        cl.toTriBool(undefined) === 'unknown' && cl.toTriBool(null) === 'unknown' &&
+          cl.toTriBool('') === 'unknown' && cl.toTriBool('   ') === 'unknown' &&
+          cl.toTriBool(NaN) === 'unknown' && cl.toTriBool(Infinity) === 'unknown',
+        [cl.toTriBool(undefined), cl.toTriBool(''), cl.toTriBool(NaN), cl.toTriBool(Infinity)]);
+
+      check('F54dp ★★★★ toTriBool: 结构体（对象/数组）→ unknown（结论不该是结构体，取不到就如实说不知道）',
+        cl.toTriBool({ IsNULL: true }) === 'unknown' && cl.toTriBool([false]) === 'unknown', null);
+
+      check('F54dp ★★★ toTriBool: 解释不了的字符串 → unknown（不做「非空即真」的猜测）',
+        cl.toTriBool('abc') === 'unknown' && cl.toTriBool('2') === 'unknown', null);
+
+      // ——— isDupContractReady：契约完整性（缺一项就不许开） ———
+      const readyFull = { enabled: true, resultPath: 'result.IsNULL', duplicateWhen: 'truthy' };
+      check('F54dp ★★★★ isDupContractReady: 三项齐全才 true',
+        cl.isDupContractReady({ dupCheck: readyFull }) === true, null);
+      check('F54dp ★★★★ isDupContractReady: 未启用 → false（即使用户顺手填了路径）',
+        cl.isDupContractReady({ dupCheck: { ...readyFull, enabled: false } }) === false, null);
+      check('F54dp ★★★★ isDupContractReady: 缺 resultPath → false',
+        cl.isDupContractReady({ dupCheck: { enabled: true, duplicateWhen: 'truthy' } }) === false, null);
+      check('F54dp ★★★★ isDupContractReady: 缺「哪种取值代表重复」→ false（**这是最关键的一项**）',
+        cl.isDupContractReady({ dupCheck: { enabled: true, resultPath: 'result.IsNULL' } }) === false, null);
+      check('F54dp ★★ isDupContractReady: 空/未定义接口 → false（不抛错）',
+        cl.isDupContractReady(null) === false && cl.isDupContractReady(undefined) === false &&
+          cl.isDupContractReady({}) === false, null);
+
+      // ——— judgeDupPayload：从响应得出结论 ———
+      const ckTruthy = { enabled: true, resultPath: 'result.IsNULL', duplicateWhen: 'truthy' };
+      const ckFalsy = { enabled: true, resultPath: 'result.IsNULL', duplicateWhen: 'falsy' };
+
+      const d1 = cl.judgeDupPayload({ result: { IsNULL: true } }, ckTruthy);
+      check('F54dp ★★★★★ judgeDupPayload: IsNULL=true + 方向 truthy → dup（用户点名的场景）',
+        d1.verdict === 'dup' && d1.raw === true, d1);
+
+      const d2 = cl.judgeDupPayload({ result: { IsNULL: false } }, ckTruthy);
+      check('F54dp ★★★★★ judgeDupPayload: IsNULL=false + 方向 truthy → clear',
+        d2.verdict === 'clear' && d2.raw === false, d2);
+
+      /**
+       * 🔴 同一份响应、只是把方向改成 falsy —— 结论必须**整体反转**。
+       *   这条断言把「方向是用户决策、不能替用户猜」这件事钉死在测试里：
+       *   任何「自动挑一个方向」的改动都会让本组变红。
+       */
+      const d3 = cl.judgeDupPayload({ result: { IsNULL: false } }, ckFalsy);
+      check('F54dp ★★★★★ judgeDupPayload: **同一响应换个方向 → 结论反转**（方向是用户决策，插件不得替他猜）',
+        d3.verdict === 'dup' && d3.raw === false, d3);
+
+      const d4 = cl.judgeDupPayload({ result: { IsNULL: true } }, ckFalsy);
+      check('F54dp ★★★★ judgeDupPayload: 反向同理（IsNULL=true + falsy → clear）',
+        d4.verdict === 'clear', d4);
+
+      const d5 = cl.judgeDupPayload({ result: {} }, ckTruthy);
+      check('F54dp ★★★★★ judgeDupPayload: **路径取不到 → unknown 且 reason 说清取不到**（绝不静默判 clear）',
+        d5.verdict === 'unknown' && /取不到/.test(d5.message), d5);
+
+      const d6 = cl.judgeDupPayload({ result: { IsNULL: '不明说' } }, ckTruthy);
+      check('F54dp ★★★★ judgeDupPayload: 取到但解释不了的值 → unknown（并回显原值供排查）',
+        d6.verdict === 'unknown' && d6.raw === '不明说', d6);
+
+      const d7 = cl.judgeDupPayload({ result: { IsNULL: true } }, { enabled: true, resultPath: 'result.IsNULL' });
+      check('F54dp ★★★★★ judgeDupPayload: 未指定方向 → unknown（即使值明明取到了也不许下结论）',
+        d7.verdict === 'unknown' && /哪种取值代表重复/.test(d7.message), d7);
+
+      const d8 = cl.judgeDupPayload({ result: { IsNULL: true } }, { enabled: true, duplicateWhen: 'truthy' });
+      check('F54dp ★★★★ judgeDupPayload: 未配置路径 → unknown（并点名缺的是路径）',
+        d8.verdict === 'unknown' && /路径/.test(d8.message), d8);
+
+      const d9 = cl.judgeDupPayload({ result: { IsNULL: true } }, { enabled: false, resultPath: 'result.IsNULL', duplicateWhen: 'truthy' });
+      check('F54dp ★★★ judgeDupPayload: 未启用判重的接口 → unknown（不悄悄给结论）',
+        d9.verdict === 'unknown', d9);
+
+      // 多段路径（result.data.IsNULL 这类嵌套）
+      const d10 = cl.judgeDupPayload({ result: { data: { IsNULL: '1' } } }, { enabled: true, resultPath: 'result.data.IsNULL', duplicateWhen: 'truthy' });
+      check('F54dp ★★★ judgeDupPayload: 支持多段嵌套路径（result.data.IsNULL）',
+        d10.verdict === 'dup' && d10.raw === '1', d10);
+
+      // ——— dupMessageOf：提示框文案 ———
+      check('F54dp ★★★★ dupMessageOf: 缺省文案就是用户要求的「此客户已存在」',
+        cl.dupMessageOf(undefined) === '此客户已存在' && cl.dupMessageOf({}) === '此客户已存在' &&
+          cl.dupMessageOf({ message: '   ' }) === '此客户已存在', null);
+      check('F54dp ★★★ dupMessageOf: 配置者可自定义文案',
+        cl.dupMessageOf({ message: '该客户已在 CRM 建档' }) === '该客户已在 CRM 建档', null);
+      check('F54dp ★★★ judgeDupPayload: dup 时 message 取自契约（弹框直接用这句）',
+        cl.judgeDupPayload({ result: { IsNULL: true } }, { ...ckTruthy, message: '该客户已建档' }).message === '该客户已建档',
+        null);
+      check('F54dp ★★★ judgeDupPayload: clear 时 message 为空（不打扰用户）',
+        cl.judgeDupPayload({ result: { IsNULL: false } }, ckTruthy).message === '', null);
+
+      // ——— describeDupContractRisk：配置期预警 ———
+      check('F54dp ★★★★ describeDupContractRisk: 契残缺时点名缺什么（不是笼统「配置有误」）',
+        (() => {
+          const r1 = cl.describeDupContractRisk({ enabled: true });
+          const r2 = cl.describeDupContractRisk({ enabled: true, resultPath: 'result.IsNULL' });
+          return /路径/.test(r1) && /哪种取值代表重复/.test(r2);
+        })(), [cl.describeDupContractRisk({ enabled: true }), cl.describeDupContractRisk({ enabled: true, resultPath: 'x' })]);
+      check('F54dp ★★★ describeDupContractRisk: 配全 / 未启用 → 不报警',
+        cl.describeDupContractRisk(ckTruthy) === null && cl.describeDupContractRisk({ enabled: false }) === null &&
+          cl.describeDupContractRisk(undefined) === null, null);
+
+      // ——— createCustomerApiDraft / normalizeApiDraft：草稿带出判重契约 ———
+      const fresh54 = cl.createCustomerApiDraft('api-new-54');
+      check('F54dp ★★★★ createCustomerApiDraft: 新接口带出**未启用**的判重契约骨架',
+        fresh54.dupCheck?.enabled === false && fresh54.dupCheck?.resultPath === '', fresh54.dupCheck);
+      /**
+       * 🔴 缺省**不给方向**：给了方向就等于替用户选了判重方向，
+       *   而两个方向都可能灾难性反向。必须让用户用「测试判重」自己钉。
+       */
+      check('F54dp ★★★★★ createCustomerApiDraft: **缺省不给 duplicateWhen**（替用户猜方向 = 灾难性反向）',
+        fresh54.dupCheck?.duplicateWhen === undefined, fresh54.dupCheck);
+
+      const norm54 = cl.normalizeApiDraft(
+        { id: 'api-a', endpoint: 'https://x.test/c', dupCheck: { enabled: true, resultPath: 'result.IsNULL', duplicateWhen: 'falsy', message: '重复了' } },
+        'fallback'
+      );
+      check('F54dp ★★★★ normalizeApiDraft: 判重契约逐字段重建（含方向）',
+        norm54.dupCheck?.enabled === true && norm54.dupCheck?.resultPath === 'result.IsNULL' &&
+          norm54.dupCheck?.duplicateWhen === 'falsy' && norm54.dupCheck?.message === '重复了', norm54.dupCheck);
+
+      // 🔴 深拷贝：弹窗里改草稿不得改到父级 draft（否则「还没保存注册表就变了」+「取消取消不掉」）
+      const parent54 = { id: 'api-p', endpoint: 'https://p.test/c', dupCheck: { enabled: true, resultPath: 'a.b', duplicateWhen: 'truthy', message: 'x' } };
+      const copy54 = cl.normalizeApiDraft(parent54, 'api-p');
+      copy54.dupCheck.resultPath = '改了';
+      check('F54dp ★★★★★ normalizeApiDraft: dupCheck **深拷贝**（改草稿不得穿透到父级 → 「取消取消不掉」）',
+        parent54.dupCheck.resultPath === 'a.b', { parent: parent54.dupCheck, copy: copy54.dupCheck });
+
+      // ——— 层级约束 ———
+      // ⚠️ 本块自己读盘：`read54` 是上一个块（⑭）的块级 const，跨块复用会 ReferenceError
+      const stripDP = (src) => src.replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/(^|\s)\/\/[^\n]*/g, '$1');
+      const clSrc54dp = stripDP(await fsp54.readFile(new URL('../src/utils/customerLookup.ts', import.meta.url), 'utf8'));
+      check('F54dp ★★★★ customerLookup.ts 仍零 import（判重纯逻辑不得把 SDK 拖进 Node 测试）',
+        !/^\s*import\s/m.test(clSrc54dp), null);
+      check('F54dp ★★★★ customerLookup.ts 仍不出现 fetch（判重的网络动作只能落在 services/customerApi.ts）',
+        !/\bfetch\(/.test(clSrc54dp), null);
+    }
+
+    // ---------- ⑯ 判重链路接线（源码级：防「纯函数写好了但没人调用」） ----------
+    //   🔴 断言一律用**调用形态** `/fnName\(/`：裸词在 import 行就已匹配，删掉调用也照样绿。
+    {
+      const strip54b = (src) => src.replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/(^|\s)\/\/[^\n]*/g, '$1');
+      const readB = async (rel) => strip54b(await fsp54.readFile(new URL(rel, import.meta.url), 'utf8'));
+      // ⚠️ 本块自己 import：上一步的 `cl` 是 ⑮ 块的**块级 const**，跨块引用会 ReferenceError
+      const clB = await import('../src/utils/customerLookup.ts');
+
+      // ① 请求层：唯一 fetch 落点，判重不得走缓存
+      const capi = await readB('../src/services/customerApi.ts');
+      check('F54dp ★★★★ checkCustomerDup 真的调用了 judgeDupPayload（不是自带一套判定）',
+        /judgeDupPayload\(/.test(capi), null);
+      check('F54dp ★★★★ checkCustomerDup 真的调用了 isDupContractReady（契约不全必须拦）',
+        /isDupContractReady\(/.test(capi), null);
+      check('F54dp ★★★★★ 判重请求 cache:\'no-store\'（缓存 5 分钟前的「没查到」会放行刚被录入的客户）',
+        (() => {
+          // 🔴 必须**切片到 checkCustomerDup 函数体**再断言：整份文件里查询链路也有
+          //   一处 cache:'no-store'，用裸正则会让「只改判重这一处」的反向注入漏检（假绿）。
+          const s = capi.indexOf('export async function checkCustomerDup(');
+          if (s < 0) return false;
+          const e = capi.indexOf('export async function testCustomerDup', s);
+          const body = e > s ? capi.slice(s, e) : capi.slice(s);
+          return /cache:\s*'no-store'/.test(body);
+        })(), null);
+      check('F54dp ★★★ testCustomerDup 复用 checkCustomerDup 并保留响应原文（同一实现，防漂移）',
+        /testCustomerDup[\s\S]{0,200}?checkCustomerDup\(/.test(capi) && /keepPayload:\s*true/.test(capi), null);
+      check('F54dp ★★★★ 业务错误码先于判重结论（鉴权失效时响应里任何字段都不可信）',
+        /!codeOk\s*&&\s*!isNoResultCode\(code\)/.test(capi), null);
+
+      // ② 收集层：只有「开了 customerLookup + 开了 checkDupInLibrary + 值非空」才收集
+      const uc = await readB('../src/services/uniqueCheck.ts');
+      check('F54dp ★★★★★ collectLibraryDupTargets 同时要求 customerLookup.enabled 与 checkDupInLibrary',
+        /f\.customerLookup\?\.enabled\s*!==\s*true/.test(uc) && /f\.customerLookup\?\.checkDupInLibrary\s*!==\s*true/.test(uc), null);
+      check('F54dp ★★★★ 判重收集排除隐藏字段（隐藏字段的值不入库，与表内查重口径一致）',
+        /isHiddenField\(cond,\s*tableId,\s*f\.fieldId\)/.test(uc), null);
+      check('F54dp ★★★★ checkLibraryDuplicates 的 unknown 进 failures 而不是被吞掉（失败 ≠ 通过）',
+        /r\.verdict\s*===\s*'unknown'[\s\S]{0,400}?failures\.push/.test(uc), null);
+      check('F54dp ★★★★ checkLibraryDuplicates 的 dup 进 hits（供弹提示框）',
+        /r\.verdict\s*===\s*'dup'[\s\S]{0,400}?hits\.push/.test(uc), null);
+      check('F54dp ★★★ uniqueCheck 不自己发起 fetch（请求层单一落点在 customerApi.ts）',
+        !/\bfetch\(/.test(uc), null);
+
+      // ③ 提交链路：三态分别处置，且都在 submitForm **之前**
+      const frIdx = await readB('../src/components/FormRenderer/index.tsx');
+      const iLib = frIdx.indexOf('checkLibraryDuplicates(');
+      const iSubmit = frIdx.indexOf('await submitForm(');
+      check('F54dp ★★★★★ 客户档案库判重在 **submitForm 之前**（放到之后 = 数据已经写进去了）',
+        iLib > -1 && iSubmit > -1 && iLib < iSubmit, { iLib, iSubmit });
+      check('F54dp ★★★★★ 命中重复时**弹提示框**（用户点名的「弹出提示框此客户已存在」）',
+        /Modal\.error\(/.test(frIdx.slice(iLib, iSubmit)) && /'此客户已存在'/.test(frIdx), null);
+      check('F54dp ★★★★★ 命中重复时**阻止提交**（弹完框还得 return，否则框一关就照样写进去了）',
+        (() => {
+          const seg = frIdx.slice(frIdx.indexOf('lib.hits.length > 0'), frIdx.indexOf('lib.failures.length > 0'));
+          return /submittingRef\.current\s*=\s*false/.test(seg) && /return;/.test(seg);
+        })(), null);
+      check('F54dp ★★★★★ 无法校验时**同样阻止提交**并说明原因（绝不静默放行）',
+        (() => {
+          const seg = frIdx.slice(frIdx.indexOf('lib.failures.length > 0'), frIdx.indexOf('await submitForm('));
+          return /无法校验/.test(seg) && /submittingRef\.current\s*=\s*false/.test(seg) && /return;/.test(seg);
+        })(), null);
+      check('F54dp ★★★★ 判重抛异常也阻止提交（catch 里同样必须 return）',
+        /客户档案库判重出错[\s\S]{0,200}?return;/.test(frIdx), null);
+      check('F54dp ★★★★ 表内查重在前、外部判重在后（先做不花钱的，省一次企业库配额）',
+        frIdx.indexOf('dup.errors.length > 0') < iLib, { dup: frIdx.indexOf('dup.errors.length > 0'), lib: iLib });
+      /**
+       * ★ 本断言**曾经锁死旧写法** `/resolveCustomerApi\(config\.customerApis,\s*apiId\)/`，
+       *   而那个写法本身就是 2026-12-07 的缺陷根源：`config` 是 `FormPluginConfig`（单份表单），
+       *   注册表却在 `PluginData` 顶层 → 运行时**恒 undefined** → 字段全报「尚未配置任何外部接口」。
+       *
+       * 🔴 教训（§16「断言作用域与被验证代码不同宽」的最深一例）：
+       *   断言把**错误写法固化成了期望**，于是缺陷越修越"绿"，测试反而成了阻碍。
+       *   现在改为断言「解析确实交给 `resolveCustomerApi`」+「注册表来自已修正的变量」，
+       *   并**显式禁止**回落旧写法（避免将来又改回去）。
+       */
+      check('F54dp ★★★★ 提交链路把 apiId 解析交给 resolveCustomerApi（不自己翻注册表结构）',
+        /resolveCustomerApi\(\s*\w+(\.\w+)?\s*,\s*apiId\s*\)/.test(frIdx) &&
+          !/resolveCustomerApi\(config\.customerApis\s*,\s*apiId\)/.test(frIdx), null);
+      check('F54dp ★★★ 接口失配时不回落第一个接口（跨单位查错库比「用不了」更危险）',
+        /未找到该字段引用的外部接口/.test(frIdx), null);
+
+      // ④ 配置端：字段级开关 + 接口级契约编辑
+      const cle = await readB('../src/components/ConfigPanel/CustomerLookupEditor.tsx');
+      check('F54dp ★★★★★ CustomerLookupEditor 有字段级开关「也校验客户档案库」',
+        /checkDupInLibrary/.test(cle) && /setCheckDupInLibrary/.test(cle), null);
+      check('F54dp ★★★★ 开关落盘走「开启才写」的缺省剥离（false 不占 10240 B）',
+        /checkDupInLibrary\s*\?\s*\{\s*checkDupInLibrary:\s*true/.test(cle), null);
+      /**
+       * 🔴 契约不全时在**配置期**就拦下保存。
+       *   运行期拦只会表现成「所有人都提交不了」，而配置者还以为是接口挂了。
+       *
+       * ⚠️ 必须**切片到 handleSave 函数体**再断言：本文件里 UI 区块也调了一次
+       *   `isDupContractReady`（用于显示「契约已配全 ✅」）。用整文件裸正则会让
+       *   「只删保存期校验、留着 UI 那处」的反向注入漏检（假绿）。
+       */
+      check('F54dp ★★★★★ 开启判重但契约不全 → **保存期就拦下**（否则运行期全员提交失败却不说明原因）',
+        (() => {
+          const s = cle.indexOf('const handleSave = ');
+          if (s < 0) return false;
+          const e = cle.indexOf('return (', s);
+          const body = e > s ? cle.slice(s, e) : cle.slice(s);
+          return /isDupContractReady\(/.test(body) && /setSaveError\(/.test(body);
+        })(), null);
+
+      const cae = await readB('../src/components/ConfigPanel/CustomerApiEditor.tsx');
+      check('F54dp ★★★★ CustomerApiEditor 提供判重契约编辑（路径 + 方向）',
+        /resultPath/.test(cae) && /duplicateWhen/.test(cae) && /DupContractEditor/.test(cae), null);
+      check('F54dp ★★★★★ 「测试判重」按钮真实调用 testCustomerDup（让实测响应来钉方向，而不是让用户猜）',
+        /testCustomerDup\(/.test(cae), null);
+      check('F54dp ★★★ CustomerApiEditor 展示契约风险提示（describeDupContractRisk 非死代码）',
+        /describeDupContractRisk\(/.test(cae), null);
+      /**
+       * 🔴 「原始响应」展开必须是**独立 state**。
+       *   早期写法用 `rawPayload === ''` 当开关 → 展开动作会把数据本身改坏。
+       */
+      check('F54dp ★★★★ 原始响应展开用独立 state（不借 rawPayload 的值当开关，否则把数据改坏）',
+        /rawOpen/.test(cae) && /setRawOpen\(/.test(cae), null);
+
+      // ⑤ 持久化：接口级 dupCheck 必须往返（漏登记 → 保存成功但刷新后判重方向丢失）
+      const thin54dp = JSON.parse(JSON.stringify(serializeConfig({
+        defaultFormId: 'f54',
+        forms: [{
+          id: 'f54', version: '1.0.0', formTitle: 't',
+          mainTable: { tableId: 'tm', tableName: 'm', sectionName: 'm', fields: [
+            { fieldId: 'f_company', fieldName: '客户名称', fieldType: FieldType.Text, visible: true, required: false,
+              customerLookup: { enabled: true, apiId: 'api-dp', checkDupInLibrary: true } },
+          ] },
+          subTables: [], conditionalRules: [],
+        }],
+        customerApis: [{
+          id: 'api-dp', name: '判重库', endpoint: 'https://dp.test/c',
+          dupCheck: { enabled: true, resultPath: 'result.IsNULL', duplicateWhen: 'falsy', message: '此客户已存在' },
+        }],
+      })));
+
+      check('F54dp ★★★★★ 字段级 checkDupInLibrary 落盘（漏登记 → 保存成功但刷新后外部判重消失）',
+        thin54dp.forms[0].mainTable.fields[0]?.customerLookup?.checkDupInLibrary === true,
+        thin54dp.forms[0].mainTable.fields[0]?.customerLookup);
+
+      const thinApi54dp = thin54dp.customerApis?.[0];
+      check('F54dp ★★★★★ 接口级 dupCheck 落盘（漏登记 → 刷新后判重契约全丢，退化成「无法校验」全体拦截）',
+        thinApi54dp?.dupCheck?.enabled === true && thinApi54dp?.dupCheck?.resultPath === 'result.IsNULL' &&
+          thinApi54dp?.dupCheck?.duplicateWhen === 'falsy', thinApi54dp?.dupCheck);
+
+      // 未启用判重的接口整个键不写（省字节）
+      const thinNoDp = JSON.parse(JSON.stringify(serializeConfig({
+        defaultFormId: 'f54',
+        forms: [{ id: 'f54', version: '1.0.0', formTitle: 't',
+          mainTable: { tableId: 'tm', tableName: 'm', sectionName: 'm', fields: [] }, subTables: [], conditionalRules: [] }],
+        customerApis: [{ id: 'api-n', name: 'n', endpoint: 'https://n.test/c', dupCheck: { enabled: false, resultPath: 'x', duplicateWhen: 'truthy', message: '' } }],
+      })));
+      check('F54dp ★★★★ 未启用判重的接口不写 dupCheck 键（不占字节）',
+        thinNoDp.customerApis?.[0]?.dupCheck === undefined, thinNoDp.customerApis?.[0]);
+
+      // ★★★ 往返：写入 ≡ 读回（含判重方向，方向错了会整体反转）
+      /**
+       * ⚠️ 铁律：node 下调 `hydrateConfig` **必须先注入 mock base**，
+       *   否则 `getBaseOrThrow()` 走永不 resolve 的宿主代理 → 整轮测试**静默卡死**
+       *   （没有「=== x/y 通过 ===」、exit=0，极难察觉）。
+       */
+      selectBaseForTest({
+        base: {
+          getTableMetaList: async () => [{ id: 'tm', name: '主表' }],
+          getTableById: async () => ({
+            getFieldMetaList: async () => [
+              { id: 'f_company', name: '客户名称', type: FieldType.Text },
+            ],
+          }),
+        },
+      });
+      const rt54dp = await hydrateConfig(JSON.parse(JSON.stringify(serializeConfig({
+        defaultFormId: 'f54',
+        forms: [{ id: 'f54', version: '1.0.0', formTitle: 't',
+          mainTable: { tableId: 'tm', tableName: 'm', sectionName: 'm', fields: [
+            { fieldId: 'f_company', fieldName: '客户名称', fieldType: FieldType.Text, visible: true, required: false,
+              customerLookup: { enabled: true, apiId: 'api-dp', checkDupInLibrary: true } },
+          ] }, subTables: [], conditionalRules: [] }],
+        customerApis: [{ id: 'api-dp', name: '判重库', endpoint: 'https://dp.test/c',
+          dupCheck: { enabled: true, resultPath: 'result.IsNULL', duplicateWhen: 'falsy', message: '此客户已存在' } }],
+      }))));
+      check('F54dp ★★★★★ 往返后判重方向**原样保留**（方向丢失/被补缺省 = 结论整体反转）',
+        rt54dp.customerApis?.[0]?.dupCheck?.duplicateWhen === 'falsy', rt54dp.customerApis?.[0]?.dupCheck);
+      check('F54dp ★★★★ 往返后字段级开关保留（且表内唯一性不受影响）',
+        rt54dp.forms[0].mainTable.fields[0]?.customerLookup?.checkDupInLibrary === true, null);
+      check('F54dp ★★★★ 往返后 resolveCustomerApi 仍能解析出该接口（判重链路可用）',
+        (() => {
+          const r = resolveCustomerApi(rt54dp.customerApis, 'api-dp');
+          return r.api?.id === 'api-dp' && r.broken === false;
+        })(), null);
+      /**
+       * 🔴 未选方向往返后仍是「未选」——reverse 的读回侧**绝不补缺省**。
+       *   补了会写成某个方向 → 判重反转，而界面上「看起来是配好的」。
+       */
+      const rtNoWhen = await hydrateConfig(JSON.parse(JSON.stringify(serializeConfig({
+        defaultFormId: 'f54',
+        forms: [{ id: 'f54', version: '1.0.0', formTitle: 't',
+          mainTable: { tableId: 'tm', tableName: 'm', sectionName: 'm', fields: [] }, subTables: [], conditionalRules: [] }],
+        customerApis: [{ id: 'api-nw', name: 'n', endpoint: 'https://nw.test/c', dupCheck: { enabled: true, resultPath: 'result.IsNULL' } }],
+      }))));
+      check('F54dp ★★★★★ 用户没选方向 → 往返后仍是**未选**（读回侧绝不补缺省方向）',
+        rtNoWhen.customerApis?.[0]?.dupCheck?.duplicateWhen === undefined &&
+          clB.isDupContractReady(rtNoWhen.customerApis?.[0]) === false, rtNoWhen.customerApis?.[0]?.dupCheck);
+      selectBaseForTest(null);
+
+      // ⑥ 单点判定：isNoResultCode 复用（防两处各写一份 NO_RESULT 名单而漂移）
+      const capiSrc = await readB('../src/services/customerApi.ts');
+      check('F54dp ★★★★ 判重复用 isNoResultCode（不自己另写一份「算不算空结果」名单）',
+        /isNoResultCode\(code\)/.test(capiSrc), null);
+
+      // ⑦ 🔴 窄面板不许挤压（2026-12-04 用户反馈「单元格无法正常录入参数」）
+      //   根因：多列 flex 硬排 + flex 项默认 `min-width: auto` →
+      //   不可收缩的长文本控件（Semi Select 长选项 / 「填入天眼查预设」按钮）独占整行，
+      //   把相邻输入框压到几十像素宽（实测 360px 面板下仅 72~92px）。
+      //   修法：flexWrap + flexBasis 换行断点 + minWidth:0。
+      //
+      // 🔴🔴 断言必须**逐行检查**而不是统计 `flexWrap` 出现次数。
+      //   反向注入证明：删掉 3 处 flexWrap 后 `>= 4` 的阈值断言**仍然全绿**（假绿）——
+      //   6 处删 3 处还剩 3~4 处，阈值给了多删一个的余量。
+      //   计数阈值只能证明「大面上还有」，不能证明「这一行没漏」。
+      const caeSrc = await readB('../src/components/ConfigPanel/CustomerApiEditor.tsx');
+      const cleSrc = await readB('../src/components/ConfigPanel/CustomerLookupEditor.tsx');
+
+      /**
+       * 扫描规则（逐行、精确）：
+       *   只挑「**含输入控件**的横向多列行」——判据是同一 JSX 行块里出现
+       *   `<Input` / `<Select` / `<InputNumber`（这些才是会被 flex 压扁的控件）。
+       *   纯「`<Switch>` + 文字说明」的开关行不算：开关尺寸固定、文字自动绕行，不会被挤扁。
+       *
+       * 🔴 为什么不按「有 gap」筛：实测 4 处开关行也带 gap，按 gap 筛会误报后被迫加豁免，
+       *   而每次豁免都是一次「说服自己不用改」的机会 —— 判据越接近真实风险越可靠。
+       */
+      const flexRowsWithoutWrap = (src, file) => {
+        const out = [];
+        const re = /display:\s*'flex'/g;
+        let m;
+        while ((m = re.exec(src)) !== null) {
+          const end = src.indexOf('}', m.index);
+          if (end < 0) continue;
+          const seg = src.slice(m.index, end);
+          if (!/gap:/.test(seg)) continue;             // 纵向行（无 gap）
+          if (/flexWrap:\s*'wrap'/.test(seg)) continue; // 已修
+          // 取该 style 之后的一小段（到下一个同级闭合标签为止）判断行内是否有输入控件
+          const after = src.slice(end, end + 400);
+          const isSwitchOnlyRow = !/<(Input|Select|InputNumber)\b/.test(after);
+          if (isSwitchOnlyRow) continue;               // 开关行：尺寸固定，不会被挤扁
+          const line = src.slice(0, m.index).split('\n').length;
+          out.push(`${file}:${line}`);
+        }
+        return out;
+      };
+
+      const caeBad = flexRowsWithoutWrap(caeSrc, 'CustomerApiEditor.tsx');
+      const cleBad = flexRowsWithoutWrap(cleSrc, 'CustomerLookupEditor.tsx');
+      check('F54dp ★★★★★ 接口卡**每一行**横向 flex 布局都必须 flexWrap（逐行扫描，防「多处只改一处」）',
+        caeBad.length === 0, caeBad);
+      check('F54dp ★★★★★ 字段弹窗**每一行**横向 flex 布局同样必须 flexWrap（漏一处窄屏仍压扁）',
+        cleBad.length === 0, cleBad);
+
+      /**
+       * 可收缩项必须带 minWidth:0 —— 同样**逐处判定**，不用计数阈值。
+       *
+       * 🔴 为什么不用 `(match).length >= N`：反向注入证明它是假绿 ——
+       *   把 7 处 minWidth 删掉 2 处（剩 5 处）后 `>= 4` 的断言**仍全绿**。
+       *   计数量只能证明「大面上还有」，不能证明「这一处没漏」。
+       */
+      const flexItemsMissingMinWidth = (src, file) => {
+        const out = [];
+        // 找所有 `flex: '1 1 …'` 或 `flex: 1`（可收缩项）
+        const re = /flex:\s*['"]?(1|'1 1)/g;
+        let m;
+        while ((m = re.exec(src)) !== null) {
+          // 该 flex 声明所在的 style 对象范围：向前找到最近的 `{{` 或 `style={{`，向后到 `}`
+          const styleStart = src.lastIndexOf('{', m.index);
+          const styleEnd = src.indexOf('}', m.index);
+          if (styleEnd < 0) continue;
+          const seg = src.slice(Math.max(0, styleStart), styleEnd);
+          if (/minWidth:\s*0|min-width:\s*0/.test(seg)) continue;
+          const line = src.slice(0, m.index).split('\n').length;
+          out.push(`${file}:${line}`);
+        }
+        return out;
+      };
+      const caeMW = flexItemsMissingMinWidth(caeSrc, 'CustomerApiEditor.tsx');
+      const cleMW = flexItemsMissingMinWidth(cleSrc, 'CustomerLookupEditor.tsx');
+      check('F54dp ★★★★★ 每个可收缩 flex 项都带 minWidth:0（逐处判定；阈值计数会漏「只删一处」）',
+        caeMW.length === 0 && cleMW.length === 0, { cae: caeMW, cle: cleMW });
+      check('F54dp ★★★ 接口名称输入框用 flexBasis 定换行断点（替代裸 flex:1）',
+        /flex:\s*'1 1 180px'/.test(caeSrc), null);
+    }
+
+    // ---------- ⑰ 接口注册表「保存 ≡ 读回」（2026-12-07 缺陷修复） ----------
+    //
+    // 🔴🔴 本次线上缺陷：客户在「05 客户档案录入接口」里填好地址与判重契约 → 点保存
+    //   → 提示「✅ 保存成功」→ 刷新回配置态**面板一片空白**，必须重新填写。
+    //
+    //   根因**不在序列化层**：`serializeConfig` / `serializeCustomerApis` 一直是对的
+    //   （⑬/⑮ 组的往返断言也确实全绿）。缺陷出在 `App.handleSaveForm`：
+    //   它把保存 payload 重组为 `{ forms, defaultFormId, baseToken }` **三样**，
+    //   而 `customerApis` 是 `PluginData` 的**顶层成员**、不在 `form` 里 → 被整份覆盖抹掉。
+    //
+    // 🔴 为什么能长期存活：体积校验（10240）与「写入≡读回」自校验都只比对
+    //   **本次写进去的那份 payload**；缺的字段在写入侧与读回侧**同时缺席**，
+    //   归一化结构比对必然一致 → 两道闸门都报「通过」。这是最阴的一类静默丢失。
+    //
+    // ⇒ 断言必须落在**组装点本身**（App.tsx / FormManager / ConfigTransferBar），
+    //   只测 serializeConfig 往返是测不出这个缺陷的（那正是 ⑬⑮ 组的假安全感来源）。
+    {
+      const strip17 = (src) =>
+        src.replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/(^|\s)\/\/[^\n]*/g, '$1');
+      const read17 = async (rel) =>
+        strip17(await fsp54.readFile(new URL(rel, import.meta.url), 'utf8'));
+
+      /**
+       * 取「某个锚点之后的一段」再判定 —— 锚点切片。
+       *
+       * 🔴 为什么不能直接 `/customerApis: /` 裸测：`src/App.tsx` 里 `customerApis`
+       *   出现 **10 次**（注释 + 4 处传参 + 2 处保存点）。删掉保存点那一行，
+       *   其余 8 处仍会让裸正则通过 → **假绿**。
+       *   本项目的实测教训：断言任何标识符前先 `grep -c`，>1 就必须切片。
+       */
+      const sliceAfter = (src, anchor, len = 900) => {
+        const i = src.indexOf(anchor);
+        return i < 0 ? '' : src.slice(i, i + len);
+      };
+
+      const appSrc17 = await read17('../src/App.tsx');
+
+      // ① handleSaveForm：保存 payload 必须带上 customerApis（本次缺陷的直接根因）
+      const saveSeg = sliceAfter(appSrc17, 'const handleSaveForm = async');
+      check('F54ac ★★★★★ handleSaveForm 重组的保存 payload **必须含 customerApis**（漏掉即整份覆盖抹掉注册表）',
+        /customerApis:\s*form\.customerApis\s*\?\?\s*data\?\.customerApis/.test(saveSeg), null);
+
+      // ② handleImportConfig：导入落地同样必须带（否则导入一份含接口的配置后被抹掉）
+      const impSeg = sliceAfter(appSrc17, 'const handleImportConfig = async');
+      check('F54ac ★★★★ handleImportConfig 落地时同样带 customerApis（导入语义是整份覆盖）',
+        /customerApis:\s*imported\.customerApis/.test(impSeg), null);
+
+      /**
+       * ③ 两个保存点**都必须**含该键 —— 逐处扫描，而不是「至少有一处」。
+       *
+       * ⚠️ 不能简单扫 `await save({`：`handleSaveForm` 传的是**变量** `await save(next)`，
+       *   字符串里根本没有对象字面量（实测：`await save(` 出现 3 次，其中 1 次是 `save(next)`、
+       *   1 次是 `save(d)`）。若按字面形态扫，会把「传变量的那处」整条漏掉 → 假绿。
+       *   正确判据是**逐个「配置对象构造点」**：
+       *     · `const next: PluginData = {`  ← handleSaveForm 的 payload
+       *     · `await save({`               ← handleImportConfig 的 payload
+       *   两处各自切片，都必须含 `customerApis:`。
+       */
+      const nextObjSeg = (() => {
+        const i = appSrc17.indexOf('const next: PluginData = {');
+        if (i < 0) return '';
+        const end = appSrc17.indexOf('};', i);
+        return end < 0 ? appSrc17.slice(i) : appSrc17.slice(i, end + 2);
+      })();
+      const importObjSeg = (() => {
+        const i = appSrc17.indexOf('await save({');
+        if (i < 0) return '';
+        const end = appSrc17.indexOf('});', i);
+        return end < 0 ? appSrc17.slice(i) : appSrc17.slice(i, end + 3);
+      })();
+      check('F54ac ★★★★★ **每一处**配置对象构造点都带上 customerApis（逐处扫描，防「只补一处」）',
+        /customerApis:/.test(nextObjSeg) && /customerApis:/.test(importObjSeg),
+        { nextObj: /customerApis:/.test(nextObjSeg), importObj: /customerApis:/.test(importObjSeg) });
+
+      // ④ FormManager 删除表单：整份覆盖保存，也必须带（否则删一份无关表单会顺带清空接口）
+      const fmSrc17 = await read17('../src/components/FormManager/index.tsx');
+      check('F54ac ★★★★★ 删除表单时带上 customerApis（onSaveData 是整份覆盖，漏掉会顺手清空注册表）',
+        /onSaveData\(\{\s*\.\.\.data,\s*forms:\s*forms2,\s*defaultFormId\s*\}\)/.test(fmSrc17), null);
+
+      // ⑤ ConfigPanel 必须能**拿到**已存注册表（否则面板恒为空 + 保存时反向抹掉）
+      const cpSrc17 = await read17('../src/components/ConfigPanel/index.tsx');
+      check('F54ac ★★★★★ ConfigPanel 接收 initialCustomerApis（注册表在 PluginData 顶层、不在单份表单里）',
+        /initialCustomerApis/.test(cpSrc17), null);
+      check('F54ac ★★★★ ConfigPanel 草稿初始化时并入注册表（否则「05」区恒空白）',
+        /customerApis:\s*initialCustomerApis/.test(cpSrc17), null);
+      check('F54ac ★★★★ 外部配置变化采纳时同样并入注册表（第二个入口，漏了会反向抹掉）',
+        /setDraft\(\{\s*\.\.\.initialConfig,\s*customerApis:\s*initialCustomerApis\s*\}\)/.test(cpSrc17), null);
+
+      // ⑥ 两个 ConfigPanel 调用点都必须传（逐处扫描：配置态 + 侧边栏编辑态）
+      {
+        /**
+         * ⚠️ 窗口必须按**真实的元素结束位置**取（`indexOf('/>')`），不能用固定长度切片。
+         *   实测：两处 `<ConfigPanel` 到 `/>` 的距离分别是 **1016 / 853** 字符
+         *   （中间夹着大段说明注释，剥注释后仍是空格），固定 600 的窗口会**整条漏掉**
+         *   → 扫描结果为空 → 断言恒红（错的不是代码，是断言）。
+         */
+        const scanSelfClosing = (src, tagName) => {
+          const out = [];
+          const re = new RegExp(`<${tagName}\\b`, 'g');
+          let m;
+          while ((m = re.exec(src)) !== null) {
+            const end = src.indexOf('/>', m.index);
+            if (end < 0) continue;
+            out.push({ at: m.index, seg: src.slice(m.index, end + 2) });
+          }
+          return out;
+        };
+        const panels = scanSelfClosing(appSrc17, 'ConfigPanel');
+        check('F54ac ★★★★★ **每一处** `<ConfigPanel ...>` 都传 initialCustomerApis（配置态 + 侧边栏编辑态，漏一处即该入口失效）',
+          panels.length >= 2 && panels.every((p) => /initialCustomerApis=/.test(p.seg)),
+          panels.map((p) => ({ at: p.at, has: /initialCustomerApis=/.test(p.seg) })));
+      }
+
+      // ⑦ ConfigTransferBar 的体积口径必须含注册表（否则低估 → 「显示 8KB 却保存报超限」）
+      const ctbSrc17 = await read17('../src/components/ConfigPanel/ConfigTransferBar.tsx');
+      check('F54ac ★★★★ ConfigTransferBar 把 customerApis 并入整份配置（体积口径与判定链路同源）',
+        // ⚠️ 正则必须容忍 `??` 前的空格：源码是 `customerApis ?? []`，
+        //   写成 `customerApis\?\?`（紧邻）会不匹配 → 假红。
+        /customerApis\s*\?\?/.test(ctbSrc17) && /withApis/.test(ctbSrc17), null);
+      {
+        // 同 ⑥：按真实 `/>` 位置切片（该元素实测跨 700+ 字符，固定窗口会漏）
+        const bars = (() => {
+          const out = [];
+          const re = /<ConfigTransferBar\b/g;
+          let m;
+          while ((m = re.exec(appSrc17)) !== null) {
+            const end = appSrc17.indexOf('/>', m.index);
+            if (end < 0) continue;
+            out.push({ at: m.index, seg: appSrc17.slice(m.index, end + 2) });
+          }
+          return out;
+        })();
+        check('F54ac ★★★★ **每一处** `<ConfigTransferBar ...>` 都传 customerApis（漏一处则该入口体积低估）',
+          bars.length >= 2 && bars.every((b) => /customerApis=/.test(b.seg)),
+          bars.map((b) => ({ at: b.at, has: /customerApis=/.test(b.seg) })));
+      }
+
+      // ⑧ 导入解析层必须把顶层注册表**原样带回**（否则导出的文件导入后接口全丢）
+      const ctSrc17 = await read17('../src/utils/configTransfer.ts');
+      check('F54ac ★★★★ parseImportPayload 原样带回 customerApis（导出含接口 → 导入必须还原）',
+        /customerApis:\s*config\.customerApis/.test(ctSrc17) ||
+          /\(config\s+as\s+any\)\.customerApis|config\.customerApis/.test(ctSrc17), null);
+    }
+
+    // ---------- ⑱ 搜索接口 / 判重接口**分开配置**（2026-12-07 新增） ----------
+    //
+    // 🔴 需求来源（用户明确答复）：「是，要两个接口分开」。
+    //
+    //   背景：两条工作流做的是**两件不同的事**，方向恰好相反 ——
+    //     · 搜索接口（天眼查 816 企业搜索）：输入关键字 → 返回**候选公司名列表**，判重方向 `falsy`；
+    //     · 判重接口（自建客户档案库）：输入公司名 → 返回**「重复/不重复」结论**，方向 `truthy`。
+    //   改造前 `collectLibraryDupTargets` 只带 `apiId`，判重被迫与搜索共用一个地址，
+    //   等于要求「企业搜索接口顺便把档案库判重也做了」—— 现实中做不到。
+    //
+    // 🔴 为什么这一组必须单独存在（不能只靠 ⑬⑮ 的往返断言）：
+    //   往返断言只证明「写进去的能读回来」。若 `collectLibraryDupTargets` 仍只读 `apiId`，
+    //   `dupApiId` 能完好往返却**在运行时被完全忽略** —— 配置界面显示「判重接口：档案库A」，
+    //   实际请求却打到搜索接口B。这正是本项目最怕的「配置显示 A、实际做 B」。
+    {
+      const strip18 = (src) =>
+        src.replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/(^|\s)\/\/[^\n]*/g, '$1');
+      const read18 = async (rel) =>
+        strip18(await fsp54.readFile(new URL(rel, import.meta.url), 'utf8'));
+
+      const types18 = await read18('../src/types/index.ts');
+      const uc18 = await read18('../src/services/uniqueCheck.ts');
+      const cle18 = await read18('../src/components/ConfigPanel/CustomerLookupEditor.tsx');
+      const cae18 = await read18('../src/components/ConfigPanel/CustomerApiEditor.tsx');
+
+      /**
+       * ★ 动态 import 取运行时函数 —— 只在**本组作用域**内绑定别名。
+       *
+       * 🔴 铁律（本项目踩过）：模块级变量是块级作用域，跨组复用会 `ReferenceError`；
+       *   同一块内若与其它组同名符号重名，esbuild 直接报错 → **必须用别名**。
+       *   这里用 `resolveCustomerApi18` / `collectLibraryDupTargets18` 与全局区分开。
+       */
+      const { resolveCustomerApi: resolveCustomerApi18 } = await import('../src/utils/customerLookup.ts');
+      const { collectLibraryDupTargets: collectLibraryDupTargets18 } = await import('../src/services/uniqueCheck.ts');
+
+      // ① 数据模型：字段级必须有独立的判重接口引用
+      const clCfgSeg = types18.slice(
+        types18.indexOf('export interface CustomerLookupConfig'),
+        types18.indexOf('export interface CustomerLookupConfig') + 3200
+      );
+      check('F54ac ★★★★★ CustomerLookupConfig 必须有独立的 `dupApiId`（判重接口引用）',
+        /dupApiId\?:\s*string/.test(clCfgSeg), null);
+
+      // ② 取接口口径：判重接口优先、回落搜索接口。
+      /**
+       * 🔴🔴 2026-12-07 起口径的实现**收敛到单点函数 `dupApiIdOf()`**
+       *   （`utils/customerLookup.ts`）—— 三个调用点共用：
+       *   选中即查（CustomerLookupInput）、提交收集（本函数）、配置面板显示。
+       *
+       *   此前这三处各写一份 `dupApiId ?? apiId`；本轮「选中即查」把调用点从 1 个
+       *   变成 3 个，再各写一份就是**必然的**「多处只改一处」隐患。
+       *   ⇒ 断言随之改为：① 收集处调用 `dupApiIdOf`；② 内联口径写法**清零**。
+       */
+      check('F54ac ★★★★★ collectLibraryDupTargets 用 `dupApiIdOf(f.customerLookup)` 单点解析判重接口',
+        /apiId:\s*dupApiIdOf\(f\.customerLookup\)/.test(uc18), null);
+      // 🔴 逐处：`apiId: f.customerLookup?.apiId` 的**旧写法必须清零**（主表/子表两处各写一遍的隐患）
+      {
+        const stale = uc18.match(/apiId:\s*f\.customerLookup\?\.apiId(?!\s*\?)/g) ?? [];
+        check('F54ac ★★★★★ 主表与子表两处都**不再**直接取 `customerLookup.apiId`（防「只改一处」）',
+          stale.length === 0, { staleCount: stale.length });
+      }
+      // 🔴 逐处：内联的 `??` 口径也必须清零（口径只能有一个真相来源）
+      {
+        const inlineDup = uc18.match(/customerLookup\?\.dupApiId\s*\?\?/g) ?? [];
+        check('F54ac ★★★★★ uniqueCheck 里**不再内联** `?? dupApiId` 口径（口径只能有一个真相来源）',
+          inlineDup.length === 0, { inlineCount: inlineDup.length });
+      }
+      // 🔴 反证：主表与子表两处都必须走同一个解析函数（若某一处漏了，那处就退化回搜索接口）
+      {
+        const callSites = uc18.match(/apiId:\s*dupApiIdOf\(f\.customerLookup\)/g) ?? [];
+        check('F54ac ★★★★★ 主表 + 子表**两处**都调用同一解析函数（计数量断言：必须恰好 2 处）',
+          callSites.length === 2, { count: callSites.length });
+      }
+      // 🔴 且该函数必须是从 customerLookup 导入的（不是本文件里另造一个同名局部函数）
+      check('F54ac ★★★★★ `dupApiIdOf` 从 customerLookup 导入（不是本文件另造的副本）',
+        /import\s*\{[^}]*dupApiIdOf[^}]*\}\s*from\s*'\.\.\/utils\/customerLookup'/.test(uc18), null);
+
+      // ③ 存在性校验：显式指定的判重接口失配时**绝不回落**
+      check('F54ac ★★★★★ 判重接口失配时**保存期就拦下**（不静默回落搜索接口）',
+        /所选的判重接口已不存在/.test(cle18), null);
+
+      // ④ 契约校验必须落在**判重接口**上（落在搜索接口上会形成无解死锁：
+      //    搜索接口本来就没有判重契约 → 永远存不下）
+      {
+        const saveSeg18 = cle18.slice(
+          cle18.indexOf('const handleSave = () =>'),
+          cle18.indexOf('const handleSave = () =>') + 6000
+        );
+        check('F54ac ★★★★★ 契约完整性校验针对**判重接口**（effDupApi），不是搜索接口',
+          /isDupContractReady\(effDupApi/.test(saveSeg18), null);
+        const stalePick = /isDupContractReady\(\s*(picked|selectedApi)\b/.test(saveSeg18);
+        check('F54ac ★★★★★ 契约校验**不再**针对搜索接口（否则用户被迫在搜索接口上伪造契约才能保存）',
+          stalePick === false, null);
+      }
+
+      // ⑤ 弹窗显示口径与运行时**同源**（都是 `dupApiId ?? apiId`）：
+      //    若两边算得不一样 → 界面说「✅ 契约已配全」、运行时却按另一条接口判 → 报「无法校验」查不出原因
+      check('F54ac ★★★★★ 弹窗里「判重实际用哪个接口」与运行时同源（`dupApiId.trim() || selectedId`）',
+        /dupApiId\.trim\(\)\s*\|\|\s*selectedId/.test(cle18), null);
+
+      // ⑥ 字段落盘：判重接口**只在指定了才写键**（跟随搜索接口时不占字节）
+      {
+        const saveSeg18 = cle18.slice(cle18.indexOf('const handleSave = () =>'));
+        check('F54ac ★★★★ 判重接口走「指定了才落盘」的缺省剥离（不指定 = 不写键 = 行为不变）',
+          /trimmedDupApi\s*\?\s*\{\s*dupApiId:\s*trimmedDupApi\s*\}/.test(saveSeg18), null);
+      }
+
+      // ⑦ UI：必须有单独的判重接口选择器（用户点得到才叫「分开配置」）
+      check('F54ac ★★★★★ 字段弹窗提供**单独的**判重接口选择器（setDupApiId 有真实调用点）',
+        /setDupApiId\(/.test(cle18), null);
+      check('F54ac ★★★★ 判重接口选择器有「跟随搜索接口」的缺省语义提示（留空回落）',
+        /跟随搜索接口/.test(cle18), null);
+
+      // ⑧ 接口侧说明：判重必须是**另一条接口**（否则用户以为是同一个服务）
+      /**
+       * 🔴🔴 2026-12-07 起文案口径变了：不再是「可以/可以不是」，而是**明确要求分开** ——
+       *   因为两者回答的根本不是同一个问题（企业库有没有这家公司 ≠ 我们自己有没有建档）。
+       * 🔴🔴 2026-12-08 再次改版：判重契约**只出现在「② 客户档案库判重接口」那一块**
+       *   （`DupContractEditor` 由 `ApiCard` 按 `purpose === 'dup'` 渲染）。文案也从
+       *   「另一个地址」（当时全局并列）改为「与本块的企业搜索接口分开」。
+       *   用户原话：「天眼查搜索接口的配置中 无法『兼做客户是否已存在判重』，把该显示去除。」
+       */
+      check('F54ac ★★★★★ 判重契约区块**明确要求与企业搜索接口分开**（不是「可以共用」）',
+        /与本块的企业搜索接口分开|与企业搜索接口分开|必须与上面的.{0,4}企业搜索接口分开/.test(cae18) &&
+          /我们自己档案库里有没有这个客户/.test(cae18), null);
+      check('F54ac ★★★★★ 该区块说清「拿搜索接口判重会拦住全部新客户」的后果（让人不敢乱选）',
+        /拦住全部新客户/.test(cae18) && /我们自己的档案库里有没有这个客户|我们自己档案库里/.test(cae18), null);
+
+      // ⑨ 反向证明：`dupApiId` 沿用的是「引用 id」而不是「内联地址」（体积口径铁律）
+      //    —— 若哪天有人把 endpoint 内联进字段级配置，体积会暴涨且与注册表脱节
+      {
+        const modelSeg18 = types18.slice(
+          types18.indexOf('export interface CustomerLookupConfig'),
+          types18.indexOf('export interface PersonReference')
+        );
+        check('F54ac ★★★★ 判重接口是**引用 id**（不是内联 endpoint），与注册表口径一致',
+          /dupApiId\?:\s*string/.test(modelSeg18) && !/dupEndpoint/.test(modelSeg18), null);
+      }
+
+      // ⑩ 保存 ≡ 读回：`dupApiId` 必须原样往返。
+      //    🔴 漏登记进 KEEP_FIELDS 会被 `trimField` 静默剥离 → 保存成功、刷新后判重接口丢失，
+      //       退化成「跟随搜索接口」→ 拿候选列表当档案库判重（结论全错却不报错）。
+      //
+      // ⚠️ 铁律：node 下调 `hydrateConfig` 必须先注入 mock base，否则走永不 resolve 的
+      //    宿主代理 → 整轮测试**静默卡死**（无「=== x/y 通过 ===」、exit=0）。
+      selectBaseForTest({
+        base: {
+          getTableMetaList: async () => [{ id: 'tm18', name: '主表' }],
+          getTableById: async () => ({
+            getFieldMetaList: async () => [
+              { id: 'f_company', name: '客户名称', type: FieldType.Text },
+            ],
+          }),
+        },
+      });
+      const thin18 = JSON.parse(JSON.stringify(serializeConfig({
+        defaultFormId: 'f18',
+        forms: [{ id: 'f18', version: '1.0.0', formTitle: 't',
+          mainTable: { tableId: 'tm18', tableName: 'm', sectionName: 'm', fields: [
+            { fieldId: 'f_company', fieldName: '客户名称', fieldType: FieldType.Text, visible: true, required: false,
+              customerLookup: { enabled: true, apiId: 'api-search', dupApiId: 'api-dup', checkDupInLibrary: true } },
+          ] }, subTables: [], conditionalRules: [] }],
+        customerApis: [
+          { id: 'api-search', name: '企业搜索', endpoint: 'https://search.test/c', resultPath: 'result.items' },
+          { id: 'api-dup', name: '客户档案库', endpoint: 'https://lib.test/c',
+            dupCheck: { enabled: true, resultPath: 'IsNull', duplicateWhen: 'truthy', message: '' } },
+        ],
+      })));
+      check('F54ac ★★★★★ serializeConfig 后 `dupApiId` 仍在（漏登记 KEEP_FIELDS 会被静默剥离）',
+        thin18.forms[0].mainTable.fields[0]?.customerLookup?.dupApiId === 'api-dup',
+        thin18.forms[0].mainTable.fields[0]?.customerLookup);
+
+      const rt18 = await hydrateConfig(JSON.parse(JSON.stringify(thin18)));
+      const rtCfg18 = rt18.forms[0].mainTable.fields[0]?.customerLookup;
+      check('F54ac ★★★★★ 往返后 `dupApiId` 原样保留（丢失 = 判重悄悄退回搜索接口，结论全错）',
+        rtCfg18?.dupApiId === 'api-dup', rtCfg18);
+      check('F54ac ★★★★★ 往返后 `apiId` 与 `dupApiId` **是两条不同的接口**（分开配置没被压成一条）',
+        rtCfg18?.apiId === 'api-search' && rtCfg18?.dupApiId === 'api-dup',
+        { apiId: rtCfg18?.apiId, dupApiId: rtCfg18?.dupApiId });
+      check('F54ac ★★★★★ 两条接口各自解析成功（搜索走搜索库、判重走档案库）',
+        (() => {
+          const s = resolveCustomerApi18(rt18.customerApis, rtCfg18?.apiId);
+          const d = resolveCustomerApi18(rt18.customerApis, rtCfg18?.dupApiId);
+          return s.reason === 'ok' && String(s.api?.id) === 'api-search' &&
+            d.reason === 'ok' && String(d.api?.id) === 'api-dup';
+        })(), null);
+
+      // ⑪ 运行时链路：`collectLibraryDupTargets` 真的把 `dupApiId` 带出来了（端到端，不只看源码）
+      //    🔴 这是本组的**核心断言**：源码里写了 `dupApiIdOf` 不等于运行时会用。
+      {
+        const targets18 = collectLibraryDupTargets18(
+          rt18.forms[0],
+          { f_company: '某某科技有限公司' },
+          {},
+          { hiddenFields: {}, forcedRequired: {}, forcedUnrequired: {},
+            rowHiddenFields: {}, rowForcedRequired: {}, rowForcedUnrequired: {} }
+        );
+        check('F54ac ★★★★★ 运行期收集到的判重目标带的是**判重接口** id（不是搜索接口）',
+          targets18.length === 1 && targets18[0]?.apiId === 'api-dup',
+          targets18);
+      }
+
+      // ⑫ 零破坏：旧配置（只有 apiId、没有 dupApiId）→ 判重仍回落 apiId（升级后行为不变）
+      {
+        const legacy18 = await hydrateConfig(JSON.parse(JSON.stringify(serializeConfig({
+          defaultFormId: 'f18b',
+          forms: [{ id: 'f18b', version: '1.0.0', formTitle: 't',
+            mainTable: { tableId: 'tm18', tableName: 'm', sectionName: 'm', fields: [
+              { fieldId: 'f_company', fieldName: '客户名称', fieldType: FieldType.Text, visible: true, required: false,
+                customerLookup: { enabled: true, apiId: 'api-search', checkDupInLibrary: true } },
+            ] }, subTables: [], conditionalRules: [] }],
+          customerApis: [{ id: 'api-search', name: '企业搜索', endpoint: 'https://search.test/c',
+            dupCheck: { enabled: true, resultPath: 'result.IsNULL', duplicateWhen: 'falsy', message: '' } }],
+        }))));
+        const t18b = collectLibraryDupTargets18(
+          legacy18.forms[0],
+          { f_company: '旧客户' },
+          {},
+          { hiddenFields: {}, forcedRequired: {}, forcedUnrequired: {},
+            rowHiddenFields: {}, rowForcedRequired: {}, rowForcedUnrequired: {} }
+        );
+        check('F54ac ★★★★★ 旧配置（只有 apiId）判重仍回落 apiId —— 升级后存量配置行为不变',
+          t18b.length === 1 && t18b[0]?.apiId === 'api-search', t18b);
+      }
+    }
+
+    // ---------- ⑳ 判重时机前移：**选中即查**（2026-12-07 第三轮需求） ----------
+    //
+    // 🔴🔴 用户原话（本轮需求的全部依据）：
+    //   「这个重复性校验功能，需要在用户选中了客户档案名称（CustomerName）后，进行查询，
+    //     并立刻返回是否重复，如果重复，则不允许继续录入客户档案。」
+    //   「该功能也可以独立开启或关闭，要与天眼查第一个接口功能区分开。
+    //     即，天眼查搜索无法『兼做客户是否已存在判重』。两个接口的功能区分要清晰。」
+    //   「与已有的『重复性校验』功能是相互独立的。因为已有的『重复性校验』是查询当前
+    //     数据表字段内容，适合小数据量。而此时我们用接口查询的外部数据库，适合大数据量。」
+    //
+    // 用户确认的口径（AskUserQuestion 答复）：
+    //   · 命中重复 → **保留并标红**（提示「为避免重复建档，建议直接查看或补充该客户资料」），
+    //     **不是清空拦截**；
+    //   · 无法判定 → **落值并警告**，可先存草稿、稍后再试；
+    //   · 提交时闸门 → **跟随同一个开关**（开启时保留、关闭时不保留）；
+    //   · 天眼查搜索预设那份判重契约 → **撤销**。
+    //
+    // ⇒ 本组锁死三件事：① 选中处**真的调用了判重**；② 命中的处置是「保留」不是「清空」；
+    //   ③ 开关关闭时**一个请求都不发**。
+    {
+      const strip20 = (src) =>
+        src.replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/(^|\s)\/\/[^\n]*/g, '$1');
+      const read20 = async (rel) =>
+        strip20(await fsp54.readFile(new URL(rel, import.meta.url), 'utf8'));
+
+      const cli20 = await read20('../src/components/FormRenderer/CustomerLookupInput.tsx');
+
+      /**
+       * ① 选中处必须真的发起判重（**调用形态**，不是裸词）。
+       *   🔴 锚点切片：`checkCustomerDup` 在本文件出现次数 >1（import 行 + 调用行），
+       *   裸正则会被 import 行骗过 —— 这正是「裸词漏检」的经典形态（§16.1）。
+       *   因此从 `handlePick` 的函数体里取，确认它真的调了 `runPickDup`。
+       */
+      check('F54ac ★★★★★ handlePick（选中处）真的触发了判重（不是只在 import 行出现函数名）',
+        (() => {
+          const i = cli20.indexOf('const handlePick = useCallback(');
+          if (i < 0) return false;
+          const j = cli20.indexOf('const handleBlur = useCallback(', i);
+          const seg = j > i ? cli20.slice(i, j) : cli20.slice(i, i + 900);
+          return /runPickDup\(/.test(seg);
+        })(), null);
+
+      check('F54ac ★★★★★ 选中后立刻请求判重：runPickDup 体内真的调用了 checkCustomerDup（带 signal）',
+        (() => {
+          const i = cli20.indexOf('const runPickDup = useCallback(');
+          if (i < 0) return false;
+          const j = cli20.indexOf('const handlePick = useCallback(', i);
+          const seg = j > i ? cli20.slice(i, j) : cli20.slice(i, i + 2000);
+          return /checkCustomerDup\(/.test(seg) && /signal:\s*controller\.signal/.test(seg);
+        })(), null);
+
+      /**
+       * ② 命中的处置必须是「**保留**」——绝不能在 dup 分支里清空值。
+       *   🔴 判据：`verdict === 'dup'` 之后的一段里**不得**出现 `emit('')` / `setKeyword('')`
+       *   （那是「清空并拦下」的写法，用户明确否掉了它）。
+       */
+      check('F54ac ★★★★★ 命中重复时**保留值**（dup 分支里不清空 form value / 输入框）',
+        (() => {
+          const i = cli20.indexOf("r.verdict === 'dup'");
+          if (i < 0) return false;
+          // dup 分支只到下一个分支判断为止
+          const j = cli20.indexOf("r.verdict === 'unknown'", i);
+          const seg = j > i ? cli20.slice(i, j) : cli20.slice(i, i + 300);
+          return !/emit\(/.test(seg) && !/setKeyword\(/.test(seg);
+        })(), null);
+
+      check('F54ac ★★★★★ 命中重复时给出用户点名的建议文案（且标红）',
+        /DUP_PICK_ADVICE/.test(cli20) &&
+          /validateStatus=\{dupHit/.test(cli20) && /'error'/.test(cli20), null);
+
+      /**
+       * ③ 无法判定 → **不阻断**（可先存草稿）。判据：unknown 分支只写提示 state，
+       *   不得有 return/清空这类阻断动作。
+       */
+      check('F54ac ★★★★★ 无法判定时只警告、不阻断（用户要求「可先保存草稿，稍后再试」）',
+        (() => {
+          const i = cli20.indexOf("r.verdict === 'unknown'");
+          if (i < 0) return false;
+          const j = cli20.indexOf('} else {', i);
+          const seg = j > i ? cli20.slice(i, j) : cli20.slice(i, i + 300);
+          return /setPickDup\(/.test(seg) && !/emit\(/.test(seg);
+        })(), null);
+
+      /**
+       * ④ 开关关闭 → **一个请求都不发**。
+       *   🔴 判据：`runPickDup` 的**第一句**就是早退（不是先请求再判断）。
+       *   写成「先请求、拿到结论再决定要不要用」= 关闭时照样烧接口配额。
+       */
+      check('54ac ★★★★★ 判重开关关闭时**一个请求都不发**（早退在发起请求之前）',
+        (() => {
+          const i = cli20.indexOf('const runPickDup = useCallback(');
+          if (i < 0) return false;
+          const j = cli20.indexOf('const seq = ++', i);
+          const seg = j > i ? cli20.slice(i, j) : '';
+          return /if\s*\(!dupOn\)\s*return;/.test(seg);
+        })(), null);
+
+      check('F54ac ★★★★★ 判重开关就取既有的 checkDupInLibrary（**不新增第二个字段级开关**，避免语义重叠）',
+        /const dupOn = cfg\?\.checkDupInLibrary === true;/.test(cli20), null);
+
+      /**
+       * ⑤ 判重接口 id 取值与提交链路**同一口径**（单点函数，防「两处各写一份」）。
+       *   🔴 三个调用点：选中处、提交收集处、配置面板显示处。
+       */
+      const uc20 = await read20('../src/services/uniqueCheck.ts');
+      check('F54ac ★★★★★ 判重接口 id 口径是**单点函数**：选中处与提交收集处都调 dupApiIdOf',
+        /dupApiIdOf\(/.test(cli20) && /dupApiIdOf\(f\.customerLookup\)/.test(uc20), null);
+      check('F54ac ★★★★ 判重接口口径的实现**只在 customerLookup.ts 一处**（uniqueCheck 不再自己算）',
+        (() => {
+          const i = uc20.indexOf('function collectLibraryDupTargets(');
+          if (i < 0) return false;
+          const seg = uc20.slice(i, i + 2500);
+          return !/dupApiId\s*\?\?\s*f\.customerLookup\?\.apiId/.test(seg) &&
+            !/dupApiId\s*\?\?\s*.*apiId/.test(seg);
+        })(), null);
+
+      /**
+       * ⑥ 提交时的兜底闸门**仍按同一个开关生效**（用户：开启时保留、关闭时不保留）。
+       */
+      check('F54ac ★★★★★ 提交时兜底判重仍要求 checkDupInLibrary（同开关管两处，语义唯一）',
+        /f\.customerLookup\?\.enabled\s*!==\s*true/.test(uc20) &&
+          /f\.customerLookup\?\.checkDupInLibrary\s*!==\s*true/.test(uc20), null);
+
+      // ⑦ 行为级：dupApiIdOf 的回落语义（纯函数直接真调，不只看源码）
+      const { dupApiIdOf: dupIdOf20, DUP_PICK_ADVICE: advice20 } = await import('../src/utils/customerLookup.ts');
+      check('F54ac ★★★★★ dupApiIdOf: 有判重接口 → 用它（不回落到搜索接口）',
+        dupIdOf20({ apiId: 'search', dupApiId: 'dup' }) === 'dup', dupIdOf20({ apiId: 'search', dupApiId: 'dup' }));
+      check('F54ac ★★★★★ dupApiIdOf: 无判重接口 → 回落搜索接口（旧配置零破坏）',
+        dupIdOf20({ apiId: 'search' }) === 'search', dupIdOf20({ apiId: 'search' }));
+      check('F54ac ★★★★ dupApiIdOf: 空白串按「未指定」处理（编辑态空串不能当成有效 id）',
+        dupIdOf20({ apiId: 'search', dupApiId: '   ' }) === 'search' &&
+          dupIdOf20({ apiId: '  ', dupApiId: '' }) === undefined &&
+          dupIdOf20(undefined) === undefined && dupIdOf20(null) === undefined,
+        [dupIdOf20({ apiId: 'search', dupApiId: '   ' }), dupIdOf20(null)]);
+      check('F54ac ★★★★ 命中重复的建议文案就是用户确认过的那句（保留并标红、建议看已有资料）',
+        advice20 === '为避免重复建档，建议直接查看或补充该客户资料', advice20);
+    }
+
+    // ---------- ⑲ 「运行时读得到注册表」（2026-12-07 第二轮缺陷） ----------
+    //
+    // 🔴🔴 用户报告：天眼查「测试连接」已通、配置页也填好了地址并保存成功，
+    //   但**填写态**每个客户名称字段仍报
+    //   「尚未配置任何外部接口，请联系表单配置者先在『客户档案录入』中登记接口地址」。
+    //
+    //   根因（**与 ⑰ 组的保存缺陷是两件独立的事**）：
+    //     `FormRenderer` 的 `config` 是 `FormPluginConfig`（**单份表单**），
+    //     而 `customerApis` 在数据模型上属 `PluginData`（**整份配置**）顶层 ——
+    //     单份表单上这个键**恒为 undefined**。原实现在两处都写
+    //     `config.customerApis`（判重解析 + Provider 注入）→ 运行时永远拿不到接口。
+    //
+    // 🔴🔴 为什么 ⑰ 组完全测不出它（本项目最深的一课）：
+    //   ⑰ 组断言全部落在**保存 payload 的组装点**（`handleSaveForm` / import /
+    //   `ConfigPanel initialCustomerApis` / `ConfigTransferBar`），
+    //   证明的是「**写进去的能读回来**」—— 而 payload 组装得完全正确。
+    //   缺陷出在**渲染时的对象层级错位**：写对了、存对了、读回对了，
+    //   只是**渲染那一步读错了对象**。又一次「断言作用域与被验证代码不同宽」（§16）。
+    //
+    // ⇒ 断言必须落在「**运行时那一步真的拿到了注册表**」：
+    //   ① `FormRenderer` 有独立 prop 且**接住了**；② 下游用局部量而非 `config.customerApis`；
+    //   ③ **每一处**调用点都传（App 预览 + RecordEdit 两处，漏一处该路径即失效）。
+    {
+      const strip19 = (src) =>
+        src.replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/(^|\s)\/\/[^\n]*/g, '$1');
+      const read19 = async (rel) =>
+        strip19(await fsp54.readFile(new URL(rel, import.meta.url), 'utf8'));
+
+      const fr19 = await read19('../src/components/FormRenderer/index.tsx');
+      const re19 = await read19('../src/components/RecordEdit/index.tsx');
+      const app19 = await read19('../src/App.tsx');
+
+      /** 取「某锚点之后的一段」（锚点切片，防裸词假绿） */
+      const slice19 = (src, anchor, len = 1200) => {
+        const i = src.indexOf(anchor);
+        return i < 0 ? '' : src.slice(i, i + len);
+      };
+
+      // ① FormRenderer 必须有独立的 customerApis prop（而不是只能从 config 上读）
+      {
+        const propsSeg = slice19(fr19, 'interface Props {', 900);
+        check('F54ac ★★★★★ FormRenderer 有独立 `customerApis` prop（注册表不在单份表单里）',
+          /customerApis\?:\s*CustomerApiConfig\[\]/.test(propsSeg), null);
+      }
+
+      // ② 取值口径单点：局部量 `apis` = prop 优先、回落 config（下游只认它）
+      {
+        const fnSeg = slice19(fr19, 'export function FormRenderer(', 700);
+        check('F54ac ★★★★★ FormRenderer 接住 prop 并算出局部量（`customerApis ?? config.customerApis`）',
+          /customerApis\s*\?\?\s*config\.customerApis/.test(fnSeg), null);
+        check('F54ac ★★★★★ FormRenderer 函数签名里真的解构了 `customerApis`（只在 Props 里声明不算）',
+          /export function FormRenderer\(\{\s*config\s*,\s*customerApis\s*,/.test(fnSeg), null);
+      }
+
+      // ③ 下游两处都必须用局部量 —— **逐处扫描**，违规清单必须为空
+      //    🔴 这正是原缺陷的形态：两处各写一遍 `config.customerApis`，改一处就漏另一处。
+      {
+        const stale = fr19.match(/resolveCustomerApi\(config\.customerApis/g) ?? [];
+        check('F54ac ★★★★★ 判重解析**不再**读 `config.customerApis`（改为局部量 `apis`）',
+          stale.length === 0, { staleCount: stale.length });
+      }
+      {
+        const stale = fr19.match(/CustomerLookupProvider\s+apis=\{config\.customerApis\}/g) ?? [];
+        check('F54ac ★★★★★ Provider 注入**不再**读 `config.customerApis`（改为局部量 `apis`）',
+          stale.length === 0, { staleCount: stale.length });
+      }
+      // 反证：两处都改用局部量（计数量断言：必须恰好 2 处）
+      {
+        const ok = fr19.match(/resolveCustomerApi\(apis,\s*apiId\)/g) ?? [];
+        const ok2 = fr19.match(/CustomerLookupProvider\s+apis=\{apis\}/g) ?? [];
+        check('F54ac ★★★★★ 两处都改用局部量 `apis`（判重解析 + Provider，必须各 1 处）',
+          ok.length === 1 && ok2.length === 1, { resolve: ok.length, provider: ok2.length });
+      }
+
+      // ④ RecordEdit 必须透传（它内部有**两处** FormRenderer，漏一处该路径就失效）
+      {
+        const propsSeg = slice19(re19, 'interface Props {', 1400);
+        check('F54ac ★★★★★ RecordEditShell 接收 customerApis（填写态必经此层）',
+          /customerApis\?:\s*CustomerApiConfig\[\]/.test(propsSeg), null);
+        check('F54ac ★★★★ RecordEditShell 函数签名里解构了 `customerApis`',
+          /export function RecordEditShell\(\{\s*config\s*,\s*customerApis\s*,/.test(re19), null);
+      }
+      {
+        const calls = re19.match(/<FormRenderer[\s\S]*?\/>/g) ?? [];
+        check('F54ac ★★★★★ RecordEdit 内**每一处** `<FormRenderer>` 都传 customerApis（逐处扫描，漏一处即失效）',
+          calls.length >= 2 && calls.every((c) => /customerApis=\{customerApis\}/.test(c)),
+          calls.map((c) => ({ has: /customerApis=\{customerApis\}/.test(c) })));
+      }
+
+      // ⑤ App 侧：**每一处** RecordEditShell 都传（directForm 路径 + activeForm 路径）
+      {
+        const calls = app19.match(/<RecordEditShell[\s\S]*?\/>/g) ?? [];
+        check('F54ac ★★★★★ App 内**每一处** `<RecordEditShell>` 都传 customerApis（直连 + 选表，漏一处即失效）',
+          calls.length >= 2 && calls.every((c) => /customerApis=\{data\?\.customerApis\}/.test(c)),
+          calls.map((c) => ({ has: /customerApis=\{data\?\.customerApis\}/.test(c) })));
+      }
+      // 预览态单独判（它取的是草稿优先：previewDraft ?? data）
+      {
+        const calls = app19.match(/<FormRenderer[\s\S]*?\/>/g) ?? [];
+        check('F54ac ★★★★★ 配置态「左预览」也传注册表（草稿优先、回退已保存）',
+          calls.length >= 1 &&
+            calls.every((c) => /customerApis=\{(previewDraft|editDraft)/.test(c)),
+          calls.map((c) => ({ has: /customerApis=\{(previewDraft|editDraft)/.test(c) })));
+      }
+
+      // ⑥ 类型 import 补齐（否则 TS 报错，且说明确实用到了该类型）
+      {
+        const impSeg19 = fr19.slice(0, fr19.indexOf("from '../../types'"));
+        check('F54ac ★★★ FormRenderer 从 types 引入 CustomerApiConfig 类型',
+          /CustomerApiConfig/.test(impSeg19), null);
+      }
+      {
+        const impSeg19 = re19.slice(0, re19.indexOf("from '../../types'"));
+        check('F54ac ★★★ RecordEdit 从 types 引入 CustomerApiConfig 类型',
+          /CustomerApiConfig/.test(impSeg19), null);
+      }
+    }
+
+    // ========================================================================
+    // ㉑ 配置流程清晰化 + 查重二选一（2026-12-08）
+    //
+    // 需求原文：
+    //   「开启『客户档案录入』功能后，首先配置天眼查检索，其次可以选择配置是否开启
+    //     唯一性校验，还是客户档案库查重功能。」
+    //   「天眼查搜索接口的配置中 无法『兼做客户是否已存在判重』，把该显示去除。」
+    //   「两个接口的功能区分要清晰。」
+    //   （AskUserQuestion 拍板）① 05 区块按用途拆成两块；② 唯一性校验与档案库判重**二选一**。
+    //
+    // 🔴 本组同时验证「纯函数行为」（真实调用）+「UI 接线」（锚点切片），
+    //   避免只在源码里搜到字符串、却证不了运行时会怎样（假绿）。
+    // ========================================================================
+    {
+      const strip21 = (src) =>
+        src.replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/(^|\s)\/\/[^\n]*/g, '$1');
+      const read21 = async (rel) =>
+        strip21(await fsp54.readFile(new URL(rel, import.meta.url), 'utf8'));
+      // 🔴🔴 唯一例外：要断言**注释语义**（如「本字段只在 purpose === 'dup' 时才有意义」）时，
+      //   绝不能用 read21 —— 它会把 `/** */` 与 `//` 一并剥掉 ⇒ 注释里的文字压根不在 seg 里，
+      //   断言恒为 false（**本会话真实踩过**：F54ac21 J 段第 2 条因此假红）。
+      //   注释本身就是被验证对象时，必须读**未剥注释的原文**。
+      const readRaw21 = async (rel) =>
+        await fsp54.readFile(new URL(rel, import.meta.url), 'utf8');
+
+      const cl21 = await read21('../src/utils/customerLookup.ts');
+      const ce21 = await read21('../src/utils/configEntry.ts');
+      const cae21 = await read21('../src/components/ConfigPanel/CustomerApiEditor.tsx');
+      const cle21 = await read21('../src/components/ConfigPanel/CustomerLookupEditor.tsx');
+      const fcl21 = await read21('../src/components/ConfigPanel/FieldConfigList.tsx');
+      const cs21 = await read21('../src/services/configSize.ts');
+      const uc21 = await read21('../src/services/uniqueCheck.ts');
+      const fr21 = await read21('../src/components/FormRenderer/index.tsx');
+      const types21 = await read21('../src/types/index.ts');
+      // 原文（含注释）—— 仅供 J 段「断言注释语义」那一条使用，见 readRaw21 注释
+      const typesRaw21 = await readRaw21('../src/types/index.ts');
+
+      /** 取「某锚点之后的一段」（锚点切片，防裸词假绿） */
+      const sl21 = (src, anchor, len = 1600) => {
+        const i = src.indexOf(anchor);
+        return i < 0 ? '' : src.slice(i, i + len);
+      };
+
+      // ——— A. 纯函数 `apiPurposeOf`：行为级验证（真实调用） ———
+      {
+        const { apiPurposeOf: apo21 } = await import('../src/utils/customerLookup.ts');
+        check('F54ac21 ★★★★★ apiPurposeOf: 显式 dup → dup；显式 search → search',
+          apo21({ purpose: 'dup' }) === 'dup' && apo21({ purpose: 'search' }) === 'search',
+          { dup: apo21({ purpose: 'dup' }), search: apo21({ purpose: 'search' }) });
+        check('F54ac21 ★★★★★ apiPurposeOf: 老配置（无 purpose）靠已启用的 dupCheck 推断为 dup',
+          apo21({ dupCheck: { enabled: true } }) === 'dup' &&
+            apo21({ dupCheck: { enabled: false } }) === 'search' &&
+            apo21({}) === 'search',
+          { on: apo21({ dupCheck: { enabled: true } }), off: apo21({ dupCheck: { enabled: false } }) });
+        check('F54ac21 ★★★★ apiPurposeOf: 显式 purpose 优先于 dupCheck（两者冲突时听显式的）',
+          apo21({ purpose: 'search', dupCheck: { enabled: true } }) === 'search', null);
+        check('F54ac21 ★★★ apiPurposeOf: 空值安全（null/undefined/非法值 → search）',
+          apo21(null) === 'search' && apo21(undefined) === 'search' && apo21({ purpose: 'zzz' }) === 'search', null);
+      }
+
+      // ——— B. 预设带用途（真实调用） ———
+      {
+        const {
+          anycrossTianyanchaPreset: at21,
+          anycrossDupLibraryPreset: ad21,
+          tianyanchaPreset: tp21,
+        } = await import('../src/utils/customerLookup.ts');
+        check('F54ac21 ★★★★★ 企业搜索预设 purpose=search（判重预设 purpose=dup）—— 职责不再混淆',
+          at21().purpose === 'search' && tp21().purpose === 'search' && ad21().purpose === 'dup',
+          { anycross: at21().purpose, self: tp21().purpose, dup: ad21().purpose });
+      }
+
+      // ——— C. 纯函数 `dupModeOf` / `applyDupMode`：二选一行为级验证 ———
+      {
+        const { dupModeOf: dmo21, applyDupMode: adm21 } = await import('../src/utils/configEntry.ts');
+        check('F54ac21 ★★★★★ dupModeOf: 两者都没开 → none',
+          dmo21({}) === 'none' && dmo21({ unique: { enabled: false } }) === 'none', null);
+        check('F54ac21 ★★★★★ dupModeOf: 只开表内 → table；只开档案库 → library',
+          dmo21({ unique: { enabled: true } }) === 'table' &&
+            dmo21({ customerLookup: { checkDupInLibrary: true } }) === 'library', null);
+        check('F54ac21 ★★★★★ dupModeOf: **两者同时为真 → library**（存量兼容，表内让位，绝不双跑）',
+          dmo21({ unique: { enabled: true }, customerLookup: { checkDupInLibrary: true } }) === 'library', null);
+
+        // applyDupMode：写入侧互斥（真实调用）
+        const f0 = { fieldId: 'a', unique: { enabled: true }, customerLookup: { enabled: true, apiId: 'x', minChars: 3 } };
+        const pTable = adm21(f0, 'table');
+        const pLib = adm21(f0, 'library');
+        const pNone = adm21(f0, 'none');
+        check('F54ac21 ★★★★★ applyDupMode(table): 开 unique、关 checkDupInLibrary（互斥写入）',
+          pTable.unique?.enabled === true && pTable.customerLookup?.checkDupInLibrary === false, pTable);
+        check('F54ac21 ★★★★★ applyDupMode(library): 开 checkDupInLibrary、关 unique',
+          pLib.unique?.enabled === false && pLib.customerLookup?.checkDupInLibrary === true, pLib);
+        check('F54ac21 ★★★★★ applyDupMode(none): 两者都关',
+          pNone.unique?.enabled === false && pNone.customerLookup?.checkDupInLibrary === false, pNone);
+        check('F54ac21 ★★★★★ applyDupMode **只改 checkDupInLibrary，不抹掉 apiId/minChars 等**（浅合并）',
+          pLib.customerLookup?.apiId === 'x' && pLib.customerLookup?.minChars === 3, pLib.customerLookup);
+        check('F54ac21 ★★★★ applyDupMode(table) 不给字段凭空塞 customerLookup（无谓占用体积）',
+          adm21({ fieldId: 'a' }, 'table').customerLookup === undefined, adm21({ fieldId: 'a' }, 'table'));
+      }
+
+      // ——— D. 运行时守卫：表内让位（真实调用 isUniqueChecked 不便，用源码锚点锁语义） ———
+      {
+        const seg = sl21(uc21, 'export function isUniqueChecked(', 900);
+        check('F54ac21 ★★★★★ isUniqueChecked 已加互斥守卫（dupModeOf === library 时表内让位）',
+          /dupModeOf\(field\)\s*===\s*'library'/.test(seg), seg.slice(0, 200));
+        check('F54ac21 ★★★★★ isUniqueChecked 仍保留原有三道前置（配置/类型/隐藏）',
+          /field\.unique\?\.enabled/.test(seg) && /UNIQUE_CHECKABLE_TYPES/.test(seg) && /isHiddenField/.test(seg), null);
+      }
+
+      // ——— E. 渲染侧同源：uniqueFields 收集也必须走 dupModeOf（否则给不执行的字段挂徽标） ———
+      {
+        const seg = sl21(fr21, 'const uniqueFields = useMemo(', 700);
+        check('F54ac21 ★★★★★ FormRenderer 的 uniqueFields 收集改用 dupModeOf（与运行时同源，不再裸取 unique.enabled）',
+          /dupModeOf\(f\)\s*!==\s*'table'/.test(seg) && !/if\s*\(\s*!f\.unique\?\.enabled\s*\)\s*return/.test(seg), seg.slice(0, 240));
+      }
+
+      // ——— F. 持久化：purpose 落盘 / 读回（漏登记即静默失效） ———
+      {
+        const serSeg = sl21(cs21, 'function serializeCustomerApis(', 2400);
+        check('F54ac21 ★★★★★ serializeCustomerApis 落盘 purpose（仅 dup 时写，search 是缺省不占字节）',
+          /a\.purpose\s*===\s*'dup'\)\s*out\.purpose\s*=\s*'dup'/.test(serSeg), null);
+        const hydSeg = sl21(cs21, 'function hydrateCustomerApis(', 4200);
+        check('F54ac21 ★★★★★ hydrateCustomerApis 读回时用 apiPurposeOf 还原用途（老配置据 dupCheck 推断）',
+          /apiPurposeOf\(/.test(hydSeg), null);
+      }
+
+      // ——— G. 05 区块按用途拆两块（UI 接线，锚点切片） ———
+      {
+        check('F54ac21 ★★★★★ 05 区块分成 ① 企业搜索接口 与 ② 客户档案库判重接口 两块',
+          /① 企业搜索接口/.test(cae21) && /② 客户档案库判重接口/.test(cae21), null);
+        check('F54ac21 ★★★★★ 两块各有独立的新增按钮（添加搜索接口 / 添加判重接口）',
+          /添加搜索接口/.test(cae21) && /添加判重接口/.test(cae21), null);
+        check('F54ac21 ★★★★★ ApiCard 按用途渲染（purpose prop 决定渲染搜索字段还是判重契约）',
+          /purpose:\s*'search'\s*\|\s*'dup'/.test(cae21) &&
+            /const isDup = purpose === 'dup'/.test(cae21), null);
+        check('F54ac21 ★★★★★ 判重契约**仅在判重卡片**渲染（`{isDup && <DupContractEditor`）',
+          /\{\s*isDup\s*&&\s*<DupContractEditor/.test(cae21), null);
+        check('F54ac21 ★★★★★ 企业搜索卡片不再出现任何「判重器」字样（用户要求把该显示去除）',
+          !/用作「客户是否已存在」判重器/.test(cae21) &&
+            !/不要把「天眼查企业搜索」这条接口勾成判重器/.test(cae21), null);
+        check('F54ac21 ★★★★ 分组回写用**原始索引**（`{ api, i }`），不拿子列表下标去删/改',
+          /groups\.search/.test(cae21) && /const groups = useMemo/.test(cae21) &&
+            /updateAt\(i, patch\)/.test(cae21), null);
+      }
+
+      // ——— H. 字段弹窗：③ 区块改三选一 + 按用途过滤判重下拉 ———
+      {
+        check('F54ac21 ★★★★★ 字段弹窗 ③ 区块是「查重方式（二选一）」三选一单选',
+          /查重方式（二选一）/.test(cle21) &&
+            /chooseTableUnique/.test(cle21) && /chooseLibraryDup/.test(cle21) && /chooseNoDup/.test(cle21), null);
+        check('F54ac21 ★★★★★ 三选一使用 dupModeOf 裁决口径（不自己拼判断）',
+          /dupModeOf/.test(cle21) && /const dupChoice: DupMode/.test(cle21), null);
+        check('F54ac21 ★★★★★ 保存时用 applyDupMode 产出互斥补丁并回传（写入侧单点）',
+          /applyDupMode\(/.test(cle21) && /dupPatch/.test(cle21), null);
+        check('F54ac21 ★★★★★ 判重接口下拉按用途过滤（`listApiOptions(apisLocal, \'dup\')`）',
+          /listApiOptions\(apisLocal,\s*'dup'\)/.test(cle21), null);
+        check('F54ac21 ★★★★ 搜索接口下拉**不**过滤（避免存量接口凭空消失 + 与运行时回落口径错配）',
+          /const apiOptions = listApiOptions\(apisLocal\)/.test(cle21), null);
+        check('F54ac21 ★★★★ 已配置的判重接口即使用途未标 dup 也保留在下拉里（不静默消失）',
+          /（当前所选，用途未标为判重）/.test(cle21), null);
+      }
+
+      // ——— I. 字段列表：唯一性开关与判重互斥（两处保留 + 自动互斥） ———
+      {
+        const seg = sl21(fcl21, 'canUniqueCheck(f.fieldType) && (', 800);
+        check('F54ac21 ★★★★★ 字段列表的唯一性开关勾选态取真实生效口径（dupModeOf === table）',
+          /checked=\{dupModeOf\(f\)\s*===\s*'table'\}/.test(seg), seg.slice(0, 260));
+        check('F54ac21 ★★★★★ 字段列表的唯一性开关 onchange 走 applyDupMode（自动互斥，不手写 unique:）',
+          /applyDupMode\(f,\s*v\s*\?\s*'table'\s*:\s*'none'\)/.test(seg), seg.slice(0, 400));
+        check('F54ac21 ★★★★ 字段列表已导入 applyDupMode / dupModeOf',
+          /applyDupMode/.test(fcl21) && /dupModeOf/.test(fcl21), null);
+      }
+
+      // ——— J. 类型注释：purpose 已建模（有注释说明为何不能靠 dupCheck 推断） ———
+      {
+        const seg = sl21(types21, 'export interface CustomerApiConfig', 2600);
+        check('F54ac21 ★★★★ CustomerApiConfig 已有 purpose 字段（搜索 / 判重）',
+          /purpose\?:\s*'search'\s*\|\s*'dup'/.test(seg), null);
+        // 🔴 本条断言的对象是**注释语义本身**（注释即规格），故必须读**未剥注释的原文** typesRaw21。
+        //   若误用 types21（已 strip），注释被剥光 ⇒ 断言恒为 false（假红，本会话真实踩过）。
+        const segJ = sl21(typesRaw21, '判重契约（2026-12-04 新增', 1200);
+        check('F54ac21 ★★★★ dupCheck 注释已标明「仅 purpose === dup 时才有意义」',
+          /只在\s*`purpose === 'dup'`\s*的接口上才有意义/.test(segJ), segJ.slice(0, 220));
+      }
+
+      // ——— K. validateCustomerApi：判重契约提示只在判重接口上 ———
+      {
+        const seg = sl21(cl21, 'export function validateCustomerApi(', 4200);
+        check('F54ac21 ★★★★★ validateCustomerApi 的判重契约警告只在 purpose===dup 时给（搜索卡片不再冒出看不懂的警告）',
+          /apiPurposeOf\(api\)\s*===\s*'dup'/.test(seg), null);
+      }
+    }
+
   }
 
   const failed = results.filter((r) => !r.pass);

@@ -13,7 +13,7 @@
  * 体积估算：30 字段单选列全配置 × 30 个 options → 单表约 10-15KB
  *          瘦身后单表约 2-3KB（每个字段只留几个用户决策字段：visible/required/label/placeholder/defaultValue/readonly/order）
  */
-import { FieldConfig, FormPluginConfig, PluginData, RecordEditConfig, SubTableConfig } from '../types';
+import { FieldConfig, FormPluginConfig, PluginData, RecordEditConfig, SubTableConfig, CustomerApiConfig } from '../types';
 import {
   FieldMetaLite,
   getFieldMetaList,
@@ -32,6 +32,13 @@ import { getTableStrict } from './appContext';
  *    configSize.ts 本来就被回归测试直接 import，不引入额外依赖。
  */
 import { MAX_LIST_DETAIL_FIELDS } from '../utils/recordListDisplay';
+/**
+ * 🔴 接口「用途」的判定**只有这一份定义源**在 `utils/customerLookup.apiPurposeOf()`。
+ *   这里 import 而不是在 `hydrateCustomerApis` 里再写一份 `dupCheck?.enabled` 判断 ——
+ *   两处各判一套 ⇒ 迟早出现「序列化按新口径、读回按旧口径，面板与运行时错配」。
+ *   ⚠️ `customerLookup.ts` 零 import（刻意的），故不会形成循环依赖。
+ */
+import { apiPurposeOf } from '../utils/customerLookup';
 
 /** 需要被剥离的运行时可重取字段（瘦身：保存前从 FieldConfig 上删掉） */
 const STRIP_FIELDS: ReadonlyArray<keyof FieldConfig> = [
@@ -57,6 +64,7 @@ const KEEP_FIELDS: ReadonlyArray<keyof FieldConfig> = [
   'dateAutoFill',  // 用户决策（日期联动预填：来源字段/偏移，体积很小）
   'defaultToCurrentUser', // ★ 用户决策（人员字段默认值＝当前用户，布尔值）
   'personRef',     // ★ 用户决策（人员名册引用：源表 + 人员字段，体积很小）2026-11-14
+  'customerLookup', // ★ 用户决策（客户档案录入：开关 + 接口 id + 阈值，体积很小）2026-12-03
   // ⚠️ 新增任何字段级配置都必须登记到这里，否则保存时被剥离 → 发布后该配置静默丢失
   // 注：未来若加 order/width 等用户决策字段，记得也加进来
 ] as const;
@@ -127,6 +135,7 @@ function untrimField(stub: any): FieldConfig {
     dateAutoFill: stub.dateAutoFill,
     defaultToCurrentUser: stub.defaultToCurrentUser,
     personRef: stub.personRef,
+    customerLookup: stub.customerLookup,
   };
 }
 
@@ -279,11 +288,167 @@ export function serializeConfig(data: PluginData): any {
       ...(form.recordEdit ? { recordEdit: serializeRecordEdit(form.recordEdit) } : {}),
     })),
     defaultFormId: data.defaultFormId,
+    /**
+     * ★ 客户档案录入接口注册表（2026-12-03）：表单级、**全部是用户决策**
+     *   （接口地址 / 请求头 / 结果路径…全无法从 base 重取），必须整体保留。
+     *   漏登记 → 配置者保存成功、发布后所有「客户档案录入」字段都报「接口不可用」。
+     *
+     * ⚠️ 但要做**空值瘦身**：字段全空的接口（刚点「添加接口」还没填）不落盘，
+     *   否则一次误点就在 10240 预算里白占几十字节。
+     *   注意：**不能**把「只填了 name 没填 endpoint」的条目丢掉 ——
+     *   配置者正在编辑中，丢了会让他以为输入被吞（本项目反复踩过同类坑）。
+     */
+    ...(serializeCustomerApis(data.customerApis) ?? {}),
     // ★ 应用模式数据源标记：baseToken 必须随配置持久化（View 态据此用
     //   Workspace.getBitable 重新绑定到同一个多维表格）
     ...(data.baseToken ? { baseToken: data.baseToken } : {}),
     ...(data.baseId ? { baseId: data.baseId } : {}),
   };
+}
+
+/**
+ * 序列化表单级接口注册表。
+ *
+ * 保留策略：**有一条可用（有 endpoint 或有 name）就整体保留该条**，
+ * 只剔除"完全空白"的占位条目（三项都为空）。
+ * 空数组 / 全空 → 返回 undefined（不写键，省字节，且读回侧缺省即空表）。
+ */
+function serializeCustomerApis(
+  apis?: CustomerApiConfig[] | null
+): { customerApis: unknown[] } | undefined {
+  const list = (apis ?? []).filter(
+    (a) =>
+      !!a &&
+      (String(a.endpoint ?? '').trim() !== '' ||
+        String(a.name ?? '').trim() !== '' ||
+        (a.headers ?? []).length > 0 ||
+        (a.extraParams ?? []).length > 0)
+  );
+  if (list.length === 0) return undefined;
+  return {
+    customerApis: list.map((a) => {
+      const out: Record<string, unknown> = { id: a.id };
+      // 逐项只在有值时写（地址/名称是"用户决策"，空值不落盘）
+      if (String(a.name ?? '').trim()) out.name = a.name;
+      if (String(a.endpoint ?? '').trim()) out.endpoint = a.endpoint;
+      // method 缺省 GET：不写省 12 B/条（读回侧 `=== 'POST' ? 'POST' : 'GET'`）
+      if (a.method === 'POST') out.method = 'POST';
+      // keywordParam 缺省 'keyword'：只在非缺省时写
+      const kp = String(a.keywordParam ?? '').trim();
+      if (kp && kp !== 'keyword') out.keywordParam = kp;
+      const extras = (a.extraParams ?? []).filter((p) => String(p?.key ?? '').trim());
+      if (extras.length) out.extraParams = extras.map((p) => ({ key: p.key, value: p.value }));
+      const heads = (a.headers ?? []).filter((h) => String(h?.key ?? '').trim());
+      if (heads.length) out.headers = heads.map((h) => ({ key: h.key, value: h.value }));
+      if (String(a.resultPath ?? '').trim()) out.resultPath = a.resultPath;
+      if (String(a.nameField ?? '').trim()) out.nameField = a.nameField;
+      if (String(a.codeField ?? '').trim()) out.codeField = a.codeField;
+      /**
+       * ★ 接口用途（2026-12-08）。
+       * 🔴 只在 `'dup'` 时落盘：`'search'` 是缺省，不写省字节（读回侧缺省即 `'search'`）。
+       *   ⚠️ 这是「用户决策类字段」——它决定这张卡片出现在 05 区块的哪一块、
+       *   以及运行时按搜索还是判重去解读响应。丢了会让判重接口被当成搜索接口，
+       *   **结论静默全错**（不是报错），因此必须落盘。
+       */
+      if (a.purpose === 'dup') out.purpose = 'dup';
+      /**
+       * ⚠️ timeoutMs 是**数字**且缺省 8000：只在偏离缺省时写。
+       *   与 DEFAULT_FALSE_FIELDS 的三态铁律同理 —— 读回侧必须能区分
+       *   「用户显式设了 8000」与「没设」（当前消费侧两者等价，故可剥）。
+       */
+      if (Number.isFinite(Number(a.timeoutMs)) && Number(a.timeoutMs) !== 8000 && Number(a.timeoutMs)! > 0) {
+        out.timeoutMs = Number(a.timeoutMs);
+      }
+      /**
+       * ★ 判重契约（用户决策类配置，**必须落盘**）。
+       * 只在 `enabled` 为真时写 —— 未启用时整个键不写，省字节（读回侧缺省即「未启用」）。
+       * 🔴 `duplicateWhen` 是判重方向的**唯一依据**，一旦丢失会让判重结论反向，
+       *   因此它属于「用户决策类字段补回依赖可能失败的推导 → 不得剥离」那一类。
+       */
+      const dc = a.dupCheck;
+      if (dc?.enabled === true) {
+        const d: Record<string, unknown> = { enabled: true };
+        if (String(dc.resultPath ?? '').trim()) d.resultPath = dc.resultPath;
+        // 未选（undefined）时不写，读回仍是未选 —— 绝不补一个方向
+        if (dc.duplicateWhen === 'truthy' || dc.duplicateWhen === 'falsy') {
+          d.duplicateWhen = dc.duplicateWhen;
+        }
+        if (String(dc.message ?? '').trim()) d.message = dc.message;
+        out.dupCheck = d;
+      }
+      return out;
+    }),
+  };
+}
+
+/**
+ * 反序列化接口注册表：补齐缺省、剔除无 id 的坏数据、**不猜任何值**。
+ *
+ * 🔴 无 id 的条目必须丢弃或补 id：字段侧靠 `apiId` 引用接口，
+ *   没有 id 的接口无法被任何字段引用，留着只会让配置面板显示一张"点不中"的卡片。
+ *   策略：**补一个确定性 id**（`__legacy_api_<index>`）而不是丢弃 ——
+ *   用户辛苦填的地址不该因为早期版本没写 id 就消失。
+ */
+function hydrateCustomerApis(raw: any): CustomerApiConfig[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: CustomerApiConfig[] = [];
+  const seen = new Set<string>();
+  raw.forEach((a: any, i: number) => {
+    if (!a || typeof a !== 'object') return;
+    let id = typeof a.id === 'string' && a.id.trim() ? a.id.trim() : `__legacy_api_${i}`;
+    while (seen.has(id)) id = `${id}_dup`;
+    seen.add(id);
+    const asPairs = (v: any): { key: string; value: string }[] =>
+      Array.isArray(v)
+        ? v
+            .filter((p: any) => p && String(p.key ?? '').trim())
+            .map((p: any) => ({ key: String(p.key), value: String(p.value ?? '') }))
+        : [];
+    out.push({
+      id,
+      name: typeof a.name === 'string' ? a.name : '',
+      endpoint: typeof a.endpoint === 'string' ? a.endpoint : '',
+      method: a.method === 'POST' ? 'POST' : 'GET',
+      keywordParam: typeof a.keywordParam === 'string' && a.keywordParam.trim() ? a.keywordParam : 'keyword',
+      extraParams: asPairs(a.extraParams),
+      headers: asPairs(a.headers),
+      resultPath: typeof a.resultPath === 'string' ? a.resultPath : '',
+      nameField: typeof a.nameField === 'string' ? a.nameField : '',
+      codeField: typeof a.codeField === 'string' ? a.codeField : '',
+      timeoutMs: Number.isFinite(Number(a.timeoutMs)) && Number(a.timeoutMs) > 0 ? Number(a.timeoutMs) : 8000,
+      /**
+       * ★ 判重契约（2026-12-04）。
+       * 🔴 `duplicateWhen` **不补缺省**：读回时若用户当初没选，就必须仍是「未选」，
+       *   否则会被补成某个方向 → 判重结论整个反转（放行重复 / 拦住新客户），
+       *   而界面上看起来「配置是好的」。这是本项目最不能容忍的一类静默错误。
+       */
+      dupCheck: (() => {
+        const d = (a as any).dupCheck;
+        if (!d || typeof d !== 'object') return undefined;
+        const when = d.duplicateWhen === 'truthy' || d.duplicateWhen === 'falsy' ? d.duplicateWhen : undefined;
+        return {
+          enabled: d.enabled === true,
+          resultPath: typeof d.resultPath === 'string' ? d.resultPath : '',
+          duplicateWhen: when,
+          message: typeof d.message === 'string' ? d.message : '',
+        };
+      })(),
+      /**
+       * ★ 用途（2026-12-08）。缺省 `'search'`（不落盘的键读回即搜索接口）。
+       *
+       * 🔴🔴 老配置兼容：2026-12-04~12-08 期间只有**判重接口**会带启用中的 `dupCheck`，
+       *   那个时段还没有 `purpose` 键。这类接口读回时必须还原成 `'dup'`，
+       *   否则会被当成搜索接口塞进「搜索接口」块，配置者看到一堆莫名其妙的卡片，
+       *   且判重那块显示「无接口可用」→ 功能静默失效。
+       *   用 `apiPurposeOf` 统一推断（唯一定义源），避免这里再写一份判断。
+       */
+      purpose: apiPurposeOf({
+        purpose: (a as any).purpose,
+        dupCheck: (a as any).dupCheck as { enabled?: boolean } | undefined,
+      }),
+    });
+  });
+  return out.length ? out : undefined;
 }
 
 /**
@@ -404,8 +569,11 @@ export function describeSizeOverflow(v: ConfigSizeVerdict, formCount: number): s
 
 /** 构成分析中的一类开销 */
 export interface SizeBreakdownItem {
-  /** 稳定标识（供回归断言与 UI key 使用） */
-  key: 'forms' | 'fields' | 'subTables' | 'rules' | 'recordEdit' | 'texts' | 'optionRefs';
+  /**
+   * 稳定标识（供回归断言与 UI key 使用）。
+   * `apiRegistry` = 表单级「客户档案录入接口」注册表（地址 + 请求头，2026-12-03 新增）。
+   */
+  key: 'forms' | 'fields' | 'subTables' | 'rules' | 'recordEdit' | 'texts' | 'optionRefs' | 'apiRegistry';
   label: string;
   /** 该类内容的字节开销（用「配了 vs 没配」的差值实测，不是按字符数猜的） */
   bytes: number;
@@ -487,6 +655,10 @@ export function analyzeConfigSize(
   const countSubs = data.forms.reduce((a, f) => a + (f.subTables?.length ?? 0), 0);
   const countRules = data.forms.reduce((a, f) => a + (f.conditionalRules?.length ?? 0), 0);
   const countRecordEdit = data.forms.filter((f) => f.recordEdit?.enabled).length;
+  /** 表单级接口注册表条数（多表单共用一份，按去重后的 id 计数） */
+  const countApis = new Set(
+    (data.customerApis ?? []).map((a) => String(a?.id ?? '')).filter(Boolean)
+  ).size;
 
   /** 手填文案：字段 label/placeholder + 区块名称 + 表单说明 + 表单标题 */
   const stripTexts = (d: PluginData): PluginData => {
@@ -510,9 +682,13 @@ export function analyzeConfigSize(
   };
 
   /**
-   * 只读引用类配置（optionRef / formRef / personRef）：从别处动态取值的配置。
+   * 只读引用类配置（optionRef / formRef / personRef / customerLookup）：从别处动态取值的配置。
    * 🔴 新增此类配置时必须一并纳入，否则「构成分析」会低估这类开销，
    *   与 `measureConfigSize` 的结论产生偏差（本项目铁律：展示口径必须与判定链路同源）。
+   *
+   * ⚠️ `customerApis`（表单级接口注册表）**不在这里剥离** —— 它不是字段级配置，
+   *   且体积可能较大（地址 + 请求头）。它的归因单列在下面 `apiRegistry` 一项，
+   *   否则「引用类配置」的数字会莫名其妙地跳一大截，让用户无法判断该动哪一处。
    */
   const stripOptionRefs = (d: PluginData): PluginData => {
     for (const f of d.forms) {
@@ -520,12 +696,14 @@ export function analyzeConfigSize(
         fd.optionRef = undefined;
         fd.formRef = undefined;
         fd.personRef = undefined;
+        fd.customerLookup = undefined;
       }
       for (const s of f.subTables ?? []) {
         for (const fd of s.fields ?? []) {
           fd.optionRef = undefined;
           fd.formRef = undefined;
           fd.personRef = undefined;
+          fd.customerLookup = undefined;
         }
       }
     }
@@ -608,6 +786,22 @@ export function analyzeConfigSize(
       bytes: costOf(stripOptionRefs),
       count: 0,
       unit: '处',
+    },
+    {
+      /**
+       * ★ 表单级「客户档案录入接口」注册表（2026-12-03）。
+       * 🔴 必须单列：接口地址 / 请求头是**长文本**，一份 3 接口的注册表可能上千字节，
+       *   若不单列，用户看到「字段配置」占了大头却找不到真正的元凶。
+       *   这里用「清空注册表」的差值实测，与 measureConfigSize 同源。
+       */
+      key: 'apiRegistry',
+      label: '客户档案录入接口',
+      bytes: costOf((d) => {
+        d.customerApis = [];
+        return d;
+      }),
+      count: countApis,
+      unit: '个',
     },
   ];
 
@@ -693,9 +887,16 @@ export async function hydrateConfig(thin: PluginData): Promise<PluginData & { __
     const hydrated = await Promise.all(
       thin.forms.map((f) => hydrateForm(f, tableNames, loadFieldMeta))
     );
+    const hydratedApis = hydrateCustomerApis((thin as any).customerApis);
     const out: any = {
       forms: hydrated,
       defaultFormId: thin.defaultFormId,
+      /**
+       * ★ 客户档案录入接口注册表：原样带回（全部是用户决策，无需从 base 补全）。
+       *   显式赋值而非依赖 `...thin` —— 保证「读回来的形态」与「写进去的形态」一致，
+       *   避免将来有人在序列化里改字段名后两边悄悄不一致（同 recordEdit 的处置）。
+       */
+      ...(hydratedApis ? { customerApis: hydratedApis } : {}),
       // ★ 保留 base 归属标记（loadConfig 的跨 base 校验依赖它；组件侧无感知）
       ...(thin.baseId ? { baseId: thin.baseId } : {}),
       // ★ 保留应用模式数据源标记（保存/重放依赖）

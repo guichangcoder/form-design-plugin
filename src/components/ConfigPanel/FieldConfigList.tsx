@@ -1,16 +1,27 @@
 import React, { useState } from 'react';
-import { FieldType } from '@lark-base-open/js-sdk';
-import { DateAutoFillConfig, FieldConfig, FormFieldRef, OptionReference, PersonReference, UNIQUE_CHECKABLE_TYPES } from '../../types';
+import { DateAutoFillConfig, FieldConfig, FormFieldRef, OptionReference, PersonReference, type CustomerApiConfig, type CustomerLookupConfig } from '../../types';
 import { FIELD_TYPE_LABEL } from '../../utils/fieldMapper';
 import { FieldTypeIcon } from '../../utils/fieldTypeIcons';
 import { describeOffset } from '../../utils/dateCalc';
 import { Button, Input, Switch, Typography } from '@douyinfe/semi-ui';
-import { IconSearch, IconLink, IconCalendar, IconLayers, IconMember } from '@douyinfe/semi-icons';
-import { canConfigFormRef, canConfigOptionRef } from '../../utils/configEntry';
+import { IconSearch, IconLink, IconCalendar, IconLayers, IconMember, IconApartment } from '@douyinfe/semi-icons';
+import {
+  advancedEntryOptionsFor,
+  canConfigCustomerLookup,
+  canConfigFormRef,
+  canConfigOptionRef,
+  canUniqueCheckType as canUniqueCheck,
+  hasAnyAdvancedEntry,
+  isDateFieldType as isDateField,
+  isUserFieldType as isUserField,
+  applyDupMode,
+  dupModeOf,
+} from '../../utils/configEntry';
 import { OptionRefEditor } from './OptionRefEditor';
 import { DateAutoFillEditor } from './DateAutoFillEditor';
 import { FormRefEditor, RefBlockOption } from './FormRefEditor';
 import { PersonRefEditor } from './PersonRefEditor';
+import { CustomerLookupEditor } from './CustomerLookupEditor';
 
 interface Props {
   fields: FieldConfig[];
@@ -25,33 +36,27 @@ interface Props {
    * 未传 / 为空时「表单取值」入口不显示。
    */
   otherBlocks?: RefBlockOption[];
+  /**
+   * ★ 表单级「客户档案录入接口」注册表（2026-12-03 新增）。
+   * 未传 / 为空时**「客户档案录入」入口仍然显示**（与 formRef 的「不传就隐藏」不同），
+   * 因为它不依赖任何候选数据、数据源就在配置面板里：
+   * 注册表为空时点进去会明确提示「请先登记接口」，这比「入口莫名消失」友好得多。
+   */
+  customerApis?: CustomerApiConfig[];
 }
 
 /**
- * 高级配置区入口判定（isSelectField / canConfigOptionRef / canConfigFormRef）
+ * 高级配置区入口判定（isSelectField / canConfigOptionRef / canConfigFormRef …）
  * 已抽到 `src/utils/configEntry.ts` —— 纯函数，回归测试可真实调用，
  * 避免「只靠源码正则证明字样存在、证明不了运行时产出」的假绿。
+ *
+ * ★ 唯一性 / 日期 / 人员 三个**类型级**判定同样上提到 configEntry
+ *   （`canUniqueCheckType` / `isDateFieldType` / `isUserFieldType`），
+ *   并由 `advancedEntryOptionsFor(f.fieldType)` 统一推导整块守门的入参 ——
+ *   保证「渲染侧」与「回归测试」用的是**同一条判定链路**，不会各写一套而漂移。
  */
-/** 可配置「唯一性校验」的字段类型（可转文本比较的单值字段） */
-function canUniqueCheck(t: FieldType): boolean {
-  return UNIQUE_CHECKABLE_TYPES.includes(t);
-}
 
-/** 可配置「日期联动预填」的字段类型 */
-function isDateField(t: FieldType): boolean {
-  return t === FieldType.DateTime;
-}
-
-/**
- * 可配置「默认值＝当前用户」的字段类型：**仅人员字段**。
- * 查找引用 / 公式的字段类型是 Lookup / Formula（≠ User），天然不在此列 ——
- * 与「排除查找引用或公式字段」的要求一致，无需额外判断。
- */
-function isUserField(t: FieldType): boolean {
-  return t === FieldType.User;
-}
-
-export function FieldConfigList({ fields, onChange, currentTableId, otherBlocks }: Props) {
+export function FieldConfigList({ fields, onChange, currentTableId, otherBlocks, customerApis }: Props) {
   const [dragIndex, setDragIndex] = useState<number | null>(null);
   const [overIndex, setOverIndex] = useState<number | null>(null);
   // P2-10：字段搜索（大表下快速定位字段）。搜索时禁用拖拽排序，避免索引错乱。
@@ -64,6 +69,8 @@ export function FieldConfigList({ fields, onChange, currentTableId, otherBlocks 
   const [dateEditIndex, setDateEditIndex] = useState<number | null>(null);
   // 人员名册引用编辑器：正在编辑的字段索引（null = 关闭）
   const [personRefEditIndex, setPersonRefEditIndex] = useState<number | null>(null);
+  // 客户档案录入编辑器：正在编辑的字段索引（null = 关闭）
+  const [customerEditIndex, setCustomerEditIndex] = useState<number | null>(null);
 
   /** 是否可用「表单取值」：调用方提供了其它区块候选（旧调用方不传 → 入口不出现，零变化） */
   const formRefAvailable = (otherBlocks?.length ?? 0) > 0;
@@ -193,21 +200,39 @@ export function FieldConfigList({ fields, onChange, currentTableId, otherBlocks 
                 必填
               </label>
             </div>
-            {/* 第三行：字段级高级配置 —— 唯一性校验 / 日期联动 / 引用选项 */}
-            {(canUniqueCheck(f.fieldType) || isDateField(f.fieldType) || canConfigOptionRef(f) || canConfigFormRef(f) || isUserField(f.fieldType)) && (
+            {/* 第三行：字段级高级配置 —— 唯一性校验 / 日期联动 / 引用选项 / 客户档案录入 */}
+            {/* 🔴 整块守门走 `hasAnyAdvancedEntry` 纯函数（不再手写内联表达式）：
+                此前这里是内联的 `canUniqueCheck(..) || isDateField(..) || ...`，
+                与 configEntry 的同名纯函数各判一套 —— 新增高级入口时只改一处 →
+                整块父容器不渲染 → 子项按钮再对也看不见（正是「配置过的东西莫名消失」）。
+                收敛为单一实现后，回归测试对纯函数的断言才真正覆盖线上渲染条件。 */}
+            {hasAnyAdvancedEntry(f, advancedEntryOptionsFor(f.fieldType)) && (
               <div className="cfg-field-optionref">
                 {canUniqueCheck(f.fieldType) && (
                   <label
                     className="f-toggle"
-                    title="输入完成（失焦）时全量校验该值在数据表中是否已存在，并在输入框右侧提示；重复时阻止提交"
+                    title="输入完成（失焦）时全量校验该值在数据表中是否已存在，并在输入框右侧提示；重复时阻止提交。⚠️ 与「客户档案库判重」二选一：本开关打开会自动关掉档案库判重，反之亦然"
                   >
                     <Switch
                       size="small"
-                      checked={!!f.unique?.enabled}
+                      /**
+                       * 🔴 勾选态取**真实生效口径**（`dupModeOf === 'table'`），不裸取 `f.unique?.enabled`：
+                       *   存量配置里两者可能同时为真，而运行时 `isUniqueChecked` 判为 `'library'`
+                       *   （表内让位）。若这里仍按 `f.unique.enabled` 显示成「已开」，
+                       *   就会出现「界面开着、实际不跑」——用户怎么查都查不出为什么。
+                       */
+                      checked={dupModeOf(f) === 'table'}
                       disabled={!f.visible}
-                      onChange={(v: boolean) =>
-                        update(idx, { unique: { ...(f.unique ?? { enabled: false }), enabled: v } })
-                      }
+                      onChange={(v: boolean) => {
+                        /**
+                         * ★ 互斥由 `applyDupMode` 单点产出（2026-12-08）：
+                         *   打开本开关 → 同时把 `checkDupInLibrary` 关掉（二选一）；
+                         *   关闭本开关 → 回到 `'none'`（两者都关）。
+                         *   🔴 不手写 `update(idx, { unique: ... })` —— 那样不会碰另一档，
+                         *     结果是两个键同时为真、`dupModeOf` 只认一个，另一个变幽灵配置。
+                         */
+                        update(idx, applyDupMode(f, v ? 'table' : 'none'));
+                      }}
                     />
                     唯一性校验
                   </label>
@@ -277,6 +302,18 @@ export function FieldConfigList({ fields, onChange, currentTableId, otherBlocks 
                     {f.personRef ? '已启用名册引用' : '人员名册引用…'}
                   </Button>
                 )}
+                {canConfigCustomerLookup(f) && (
+                  <Button
+                    size="small"
+                    theme="borderless"
+                    type={f.customerLookup?.enabled ? 'primary' : 'tertiary'}
+                    icon={<IconApartment />}
+                    onClick={() => setCustomerEditIndex(idx)}
+                    title="录入时查询权威企业库，用户从「规范公司全称」候选中选定后才录入，防止同一客户出现多种写法"
+                  >
+                    {f.customerLookup?.enabled ? '已启用客户档案录入' : '客户档案录入…'}
+                  </Button>
+                )}
               </div>
             )}
           </div>
@@ -330,6 +367,33 @@ export function FieldConfigList({ fields, onChange, currentTableId, otherBlocks 
           onSave={(personRef: PersonReference | undefined) => {
             update(personRefEditIndex, { personRef });
             setPersonRefEditIndex(null);
+          }}
+        />
+      )}
+      {customerEditIndex !== null && fields[customerEditIndex] && (
+        <CustomerLookupEditor
+          visible
+          field={fields[customerEditIndex]}
+          apis={customerApis ?? []}
+          /**
+           * ★ 本区块全部字段：供「关键字公式」点选插入引用。
+           * 🔴 传**本区块**的 `fields`（不是表单全部字段）——
+           *   关键字公式读的是「同一次填写里的另一个字段」，
+           *   跨区块（子表 N 行）引用到底读哪一行无法解释，从形态上就不该允许。
+           */
+          siblingFields={fields}
+          onCancel={() => setCustomerEditIndex(null)}
+          onSave={(customerLookup: CustomerLookupConfig | undefined, patch?: Partial<FieldConfig>) => {
+            /**
+             * ★ 合并两件事（2026-12-08）：
+             *   ① `customerLookup`（本弹窗的主体）；
+             *   ② `patch`（查重方式二选一的互斥结果，由 `applyDupMode` 产出）——
+             *      它可能同时要改 `field.unique`（字段列表那个开关）与 `checkDupInLibrary`。
+             *   🔴 顺序：先铺 patch 再写 customerLookup，确保弹窗的主体结果**最终生效**，
+             *     不会被 patch 里可能存在的 customerLookup 覆盖。
+             */
+            update(customerEditIndex, { ...(patch ?? {}), customerLookup });
+            setCustomerEditIndex(null);
           }}
         />
       )}

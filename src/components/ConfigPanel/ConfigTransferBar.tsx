@@ -1,7 +1,7 @@
 import React, { useMemo, useRef, useState } from 'react';
 import { Button, Modal, Typography, Progress } from '@douyinfe/semi-ui';
 import { IconDownload, IconUpload, IconCaretdown, IconCaretup } from '@douyinfe/semi-icons';
-import { CONFIG_VERSION, FormPluginConfig, PluginData } from '../../types';
+import { CONFIG_VERSION, CustomerApiConfig, FormPluginConfig, PluginData } from '../../types';
 import {
   measureConfigSize,
   analyzeConfigSize,
@@ -25,6 +25,16 @@ interface Props {
   draftForm: FormPluginConfig | null | undefined;
   /** 页面上的全部表单（用于按「整份配置」估算体积） */
   allForms: FormPluginConfig[];
+  /**
+   * ★ 表单级「客户档案录入接口」注册表（2026-12-07 补入）。
+   *
+   * 🔴 为什么必须传：本组件负责「整份配置」的体积估算与导出，而保存是**全量覆盖**，
+   *   `customerApis` 是这份 payload 的顶层成员之一（接口地址/请求头/判重契约可能上千字节）。
+   *   不纳入 → 体积条**低估**（用户看到 8KB 却保存报超限）、导出文件**缺接口**
+   *   （拿到别的部署里导入后所有 customerLookup 字段报「接口不可用」）。
+   *   本项目铁律：展示口径必须与判定链路同源。
+   */
+  customerApis?: CustomerApiConfig[] | null;
   defaultFormId?: string;
   /** 应用模式数据源标记（补入体积估算与导出对象） */
   baseToken?: string;
@@ -62,6 +72,7 @@ function barColor(percent: number): 'success' | 'warning' | 'danger' {
 export function ConfigTransferBar({
   draftForm,
   allForms,
+  customerApis,
   defaultFormId,
   baseToken,
   onImport,
@@ -79,16 +90,25 @@ export function ConfigTransferBar({
    */
   const wholeConfig: PluginData = useMemo(() => {
     const base = allForms ?? [];
-    if (!draftForm) return { forms: base, defaultFormId: defaultFormId ?? base[0]?.id };
+    /**
+     * 🔴 `customerApis` 必须并入「整份配置」：测算与导出都按**全量覆盖**的形态来，
+     *   漏掉它会让体积低估 + 导出的文件缺接口（详见 Props 上的注释）。
+     */
+    const apis = customerApis ?? [];
+    const withApis = (p: PluginData): PluginData =>
+      apis.length > 0 ? { ...p, customerApis: apis } : p;
+    if (!draftForm) {
+      return withApis({ forms: base, defaultFormId: defaultFormId ?? base[0]?.id });
+    }
     const exists = base.some((f) => f.id === draftForm.id);
     const forms = exists
       ? base.map((f) => (f.id === draftForm.id ? draftForm : f))
       : [...base, draftForm];
-    return {
+    return withApis({
       forms,
       defaultFormId: defaultFormId ?? forms[0]?.id,
-    };
-  }, [allForms, draftForm, defaultFormId]);
+    });
+  }, [allForms, draftForm, defaultFormId, customerApis]);
 
   const verdict = useMemo(
     () => measureConfigSize(wholeConfig, { baseToken }),

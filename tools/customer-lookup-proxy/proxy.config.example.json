@@ -1,0 +1,33 @@
+{
+  "_说明": "本文件是可选的。删掉它也能跑（用内置默认值），所有字段都可用环境变量覆盖。",
+  "_优先级": "环境变量 > 本文件 > 内置默认值",
+
+  "port": 8899,
+  "host": "127.0.0.1",
+
+  "_token说明": "天眼查 open api token —— 只留在本服务端，绝不下发给前端。也可用环境变量 TIANYANCHA_TOKEN",
+  "token": "",
+
+  "_mock说明": "true = 返回模拟数据（没有企业库账号时用来跑通插件链路）。也可用环境变量 MOCK=1",
+  "mock": true,
+
+  "upstream": "http://open.api.tianyancha.com/services/open/search/2.0",
+
+  "keywordParam": "keyword",
+  "_keywordAliases说明": "额外接受的关键字参数名。让「自建代理」（发 keyword）与「Anycross」（发 CustomerName）两种预设都能打同一台代理，联调时换预设不必改代理",
+  "keywordAliases": ["CustomerName", "word", "companyName", "name"],
+  "upstreamKeywordParam": "word",
+
+  "_injectUpstreamAuth说明": "是否向上游注入 Authorization 头。自建代理打天眼查官方接口时=true；若要【中转 Anycross 回调地址】必须=false（Anycross 无需鉴权，开着会因未配置 token 被 500 卡住）。等价环境变量 INJECT_UPSTREAM_AUTH=0",
+  "injectUpstreamAuth": true,
+
+  "_中转模式示例": "要用本代理中转真实 Anycross（绕开它不返回 CORS 头的问题），把上面三项改成： upstream=<Anycross回调地址>、upstreamKeywordParam=\"CustomerName\"、injectUpstreamAuth=false。也可直接复制本目录的 proxy.config.anycross.json",
+
+  "_allowOrigins说明": "留空 [] = 回显请求来源（仅建议本地联调）。部署到公网务必填飞书域名白名单，例如 [\"https://base.feishu.cn\"]",
+  "allowOrigins": [],
+
+  "_proxyAuthToken说明": "可选。设了之后插件必须在「请求头」里带 Authorization: <该值>，防止代理被扫描到后滥用",
+  "proxyAuthToken": "",
+
+  "timeoutMs": 8000
+}

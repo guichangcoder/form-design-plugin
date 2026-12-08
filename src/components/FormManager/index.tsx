@@ -43,7 +43,14 @@ export function FormManager({ data, context, onEditForm, onSaveData }: Props) {
     const forms2 = data.forms.filter((x) => x.id !== f.id);
     const defaultFormId = defaultId === f.id ? forms2[0]?.id : defaultId;
     try {
-      await onSaveData({ forms: forms2, defaultFormId });
+      /**
+       * 🔴🔴 删除表单是**整份覆盖**保存，必须把 `customerApis` 一并带出（2026-12-07）。
+       *   `onSaveData` 最终走 `saveConfig`（整份 customConfig 覆盖）——
+       *   这里只写 `{ forms, defaultFormId }` 会把表单级的客户档案录入接口注册表
+       *   顺手清空：用户只是删了一份无关表单，所有 customerLookup 字段却集体失效。
+       *   （与 App.tsx::handleSaveForm 的缺陷同源，一次修全。）
+       */
+      await onSaveData({ ...data, forms: forms2, defaultFormId });
       toast('表单已删除', 'success');
     } catch {
       // 父层已展示具体保存错误，这里只消费 Promise，避免触发 unhandledrejection。

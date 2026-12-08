@@ -32,3 +32,8 @@ tests/regression.bundle.mjs
 
 # 开发前的本地保险快照（回滚用，不入库）
 .backup_for_personref/
+
+# 客户档案录入代理的**实际配置**（含企业库 token，绝不提交）
+tools/customer-lookup-proxy/proxy.config.json
+# 注入态排查用的临时备份目录
+.f5*_backup/

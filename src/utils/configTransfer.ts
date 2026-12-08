@@ -196,6 +196,23 @@ export function parseImportPayload(
       typeof config.defaultFormId === 'string' && config.defaultFormId
         ? config.defaultFormId
         : undefined,
+    /**
+     * 🔴🔴 表单级「客户档案录入接口」注册表必须**原样带回**（2026-12-07 缺陷修复）。
+     *
+     * 它在数据模型上属**整份配置的顶层**（`PluginData.customerApis`），不在任何一份
+     * `FormPluginConfig` 里。构造 `imported` 时若漏掉这一步，会形成一条闭合的丢数据链：
+     *   导出（含接口）→ 导入解析时丢弃 → 保存（整份覆盖）→ 接口配置彻底消失。
+     *   用户看到的是「导出/导入成功，但导入进来的部署里所有客户档案录入字段报接口不可用」。
+     *
+     * 兜底：早期形态可能把注册表挂在某份表单上（`FormPluginConfig.customerApis`），
+     *   一并兼容取回，避免老导出文件导入后接口丢失。
+     */
+    ...(config.customerApis !== undefined || forms.some((f) => f?.customerApis)
+      ? {
+          customerApis:
+            config.customerApis ?? forms.find((f) => f?.customerApis)?.customerApis,
+        }
+      : {}),
   };
 
   // ---- ④ 表存在性校验（仅在拿得到 Base 元信息时） ----
@@ -220,13 +237,21 @@ export function parseImportPayload(
 }
 
 /**
- * 收集一份配置里引用的**全部**表 ID（主表 + 子表 + 选项引用源表）。
+ * 收集一份配置里引用的**全部**表 ID（主表 + 子表 + 选项引用源表 + 人员名册源表）。
  *
  * 与 utils/dataConditions.ts::collectDeclaredTableIds 的取表口径**必须一致** ——
  * 那边是「保存时向宿主声明的授权集」，这边是「导入时的存在性校验集」，
  * 两处口径若不同，就会出现「导入时说表都在、保存时却报不属于本表」。
  * 之所以不直接 import 那个函数：它的入参是更宽的结构类型且带业务注释，
  * 这里独立实现一遍（很短）以保证本模块零依赖、可被 Node 直接 import。
+ *
+ * 🔴 2026-12-03 修正：**补齐了 `personRef.tableId`**。
+ *   此前这里只收集 `optionRef.tableId`，而 dataConditions.ts 那边早已把
+ *   `personRef` 一并收集 —— 两处口径不一致，会导致「名册表跨了 Base 时导入
+ *   不报警告、保存时才被拦」的割裂体验。本次统一。
+ *
+ * ⚠️ `customerLookup` **不在本口径内**：它引用的是外部 HTTP 接口（自建代理），
+ *   不是多维表格里的表，因此没有任何 tableId 可收集。
  */
 export function collectConfigTableIds(data: PluginData | null | undefined): string[] {
   const out: string[] = [];
@@ -237,13 +262,21 @@ export function collectConfigTableIds(data: PluginData | null | undefined): stri
     seen.add(v);
     out.push(v);
   };
+  /** 字段上的只读引用表（optionRef / personRef）—— 与 dataConditions 同口径 */
+  const pushFieldRefs = (fields: unknown[] | null | undefined) => {
+    for (const f of fields ?? []) {
+      const ff = f as { optionRef?: { tableId?: string }; personRef?: { tableId?: string } } | null;
+      push(ff?.optionRef?.tableId);
+      push(ff?.personRef?.tableId);
+    }
+  };
   for (const form of data?.forms ?? []) {
     if (!form) continue;
     push(form.mainTable?.tableId);
-    for (const f of form.mainTable?.fields ?? []) push((f as any)?.optionRef?.tableId);
+    pushFieldRefs(form.mainTable?.fields);
     for (const sub of form.subTables ?? []) {
       push(sub?.tableId);
-      for (const f of sub?.fields ?? []) push((f as any)?.optionRef?.tableId);
+      pushFieldRefs(sub?.fields);
     }
   }
   return out;

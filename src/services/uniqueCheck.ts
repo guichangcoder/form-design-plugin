@@ -40,6 +40,13 @@ import {
 import { isEmptyValue, isHiddenField } from '../utils/validator';
 import { classifySdkError } from '../utils/permError';
 import { getBase, getTableStrict } from './appContext';
+import { dupApiIdOf, type CustomerApiLike } from '../utils/customerLookup';
+/**
+ * 🔴 查重口径（表内 / 档案库 / 无）的**唯一定义源**在 `utils/configEntry.dupModeOf`。
+ *   `isUniqueChecked` 消费它来裁决「表内校验是否让位给档案库判重」（二选一铁律）。
+ *   依赖方向安全：configEntry 不 import uniqueCheck（只 import optionRef/formFieldRef/customerLookup）。
+ */
+import { dupModeOf } from '../utils/configEntry';
 
 /** 分页大小（飞书 SDK 单次上限就是 200，不可超过） */
 const PAGE_SIZE = 200;
@@ -200,7 +207,16 @@ export function normalizeForCompare(v: unknown): string {
   return String(v).trim().toLowerCase();
 }
 
-/** 该字段是否开启了唯一性校验（配置开启 + 类型支持 + 未隐藏） */
+/**
+ * 该字段是否开启「表内唯一性校验」（配置开启 + 类型支持 + 未隐藏 + **查重口径是表内**）。
+ *
+ * 🔴🔴 2026-12-08 新增末条「口径」判定：唯一性校验与「客户档案库判重」是**二选一**
+ *   （用户明确要求）。两者同时为真时（存量配置可能出现），`dupModeOf` 判为 `'library'`
+ *   —— 此时**表内校验必须让位**，不能两条链路都跑：
+ *     ① 同一份提交会打两次查重、弹两套提示，用户不知道该听哪条；
+ *     ② 更糟的是「表内说重复、档案库说没有」这类**结论冲突**，界面上无法解释。
+ *   ⇒ 让位是**刻意**的：口径由 `dupModeOf` 单点裁决，此处只消费它的结论，不自行判断。
+ */
 export function isUniqueChecked(
   field: FieldConfig,
   cond: ConditionalState,
@@ -208,6 +224,11 @@ export function isUniqueChecked(
   rowIndex?: number
 ): boolean {
   if (!field.unique?.enabled) return false;
+  /**
+   * 🔴 互斥守卫：已开启档案库判重（dupModeOf === 'library'）→ 表内校验让位。
+   *   见上方长注释（口径必须单点裁决，两条链路不得同时跑）。
+   */
+  if (dupModeOf(field) === 'library') return false;
   if (!UNIQUE_CHECKABLE_TYPES.includes(field.fieldType)) return false;
   if (isHiddenField(cond, tableId, field.fieldId, rowIndex)) return false;
   return true;
@@ -624,4 +645,194 @@ export async function checkDuplicates(
   }
 
   return { errors, failures };
+}
+
+// ============================================================================
+// 客户档案库判重（外部查重，2026-12-04）
+// ============================================================================
+
+/** 一次外部判重里某个字段的结论（供提交链路汇总成提示框） */
+export interface LibraryDupHit {
+  tableId: string;
+  fieldId: string;
+  rowIndex?: number;
+  label: string;
+  /** 被判定的值（弹框里回显，让用户知道是哪一条） */
+  value: string;
+  /** 重复时的提示正文（配置者可自定义） */
+  message: string;
+}
+
+/** 无法完成外部判重的字段（接口挂 / 契约残缺 / 结论取不到） */
+export interface LibraryDupFailure {
+  tableId: string;
+  fieldId: string;
+  rowIndex?: number;
+  label: string;
+  reason: string;
+}
+
+export interface LibraryDupResult {
+  /** 命中重复（必须阻止提交并弹提示框） */
+  hits: LibraryDupHit[];
+  /** 无法校验（同样必须阻止提交，但提示措辞不同） */
+  failures: LibraryDupFailure[];
+  /** 实际发起判重的字段/值数量（0 = 没有字段开启，调用方可据此跳过提示） */
+  checked: number;
+}
+
+/**
+ * 取出「开启了外部判重」的字段及其待判定值 —— **纯函数**（不请求，便于单测与复用）。
+ *
+ * 开启条件（三者同时满足，缺一不发请求）：
+ *   ① 字段开启了 `customerLookup`（否则它根本不是客户名录入）；
+ *   ② 字段打开了 `checkDupInLibrary`；
+ *   ③ 值非空。
+ *
+ * 🔴 为什么要求 ①：外部判重的地址与凭证来自「客户档案录入」的接口注册表。
+ *   若某字段没配客户档案录入却想单独做外部判重，它连接口都解析不出来 ——
+ *   与其在提交时抛「接口不可用」，不如从形态上就不收集它。
+ *
+ * ★ 「判重该用哪个接口」在本函数内**一次定死**（2026-12-07 新增），规则：
+ *   · 配了 `customerLookup.dupApiId`（判重接口）→ **用它**（可与搜索接口是两个不同地址）；
+ *   · 没配 → 回落 `customerLookup.apiId`（= 升级前行为：搜索与判重共用一个接口）；
+ *   · 两者都留空 → 保持 undefined，由 `resolveCustomerApi` 按「只有一个接口」的
+ *     缺省语义回落到第一个（存量单接口配置的最常见形态）。
+ *   🔴 下游只认 `target.apiId`，**不再判第二次** —— 否则「谁才是判重接口」会有
+ *   两个真相来源，迟早漂移成「界面显示 A、实际请求 B」。
+ */
+export function collectLibraryDupTargets(
+  config: FormPluginConfig,
+  mainValues: FormValues,
+  subValues: Record<string, FormValues[]>,
+  cond: ConditionalState
+): {
+  tableId: string;
+  fieldId: string;
+  rowIndex?: number;
+  label: string;
+  value: string;
+  /** ★ 已解析好的**判重接口** id（`dupApiId ?? apiId`），下游直接喂给 `resolveApi` */
+  apiId?: string;
+}[] {
+  const out: {
+    tableId: string;
+    fieldId: string;
+    rowIndex?: number;
+    label: string;
+    value: string;
+    apiId?: string;
+  }[] = [];
+  const labelOf = (f: FieldConfig) => f.label || f.fieldName || f.fieldId;
+  /**
+   * ★ 判重接口 id：**判重接口优先，回落搜索接口**（2026-12-07 新增）。
+   *
+   * 🔴 口径的**唯一定义源**在 `utils/customerLookup.dupApiIdOf()` ——
+   *   「选中即查」（CustomerLookupInput）与配置面板显示也调同一个函数。
+   *   此前此处内联写过一份 `f.customerLookup?.dupApiId ?? f.customerLookup?.apiId`，
+   *   与另两处各写一遍 ⇒ 将来改口径极易只改一处（本项目反复踩过这个坑）。
+   */
+  const want = (f: FieldConfig, tableId: string, rowIndex?: number) => {
+    if (f.customerLookup?.enabled !== true) return false;
+    if (f.customerLookup?.checkDupInLibrary !== true) return false;
+    // 隐藏字段的值不会入库，没必要判重（与表内查重的口径保持一致）
+    if (isHiddenField(cond, tableId, f.fieldId)) return false;
+    return true;
+  };
+
+  const mainTableId = config.mainTable.tableId;
+  for (const f of config.mainTable.fields) {
+    if (!want(f, mainTableId)) continue;
+    const raw = mainValues[f.fieldId];
+    if (isEmptyValue(raw)) continue;
+    const v = String(raw ?? '').trim();
+    if (!v) continue;
+    out.push({
+      tableId: mainTableId,
+      fieldId: f.fieldId,
+      label: labelOf(f),
+      value: v,
+      apiId: dupApiIdOf(f.customerLookup),
+    });
+  }
+
+  for (const sub of config.subTables) {
+    const rows = subValues[sub.tableId] ?? [];
+    for (let rowIndex = 0; rowIndex < rows.length; rowIndex += 1) {
+      const row = rows[rowIndex];
+      for (const f of sub.fields) {
+        if (!want(f, sub.tableId, rowIndex)) continue;
+        const raw = row?.[f.fieldId];
+        if (isEmptyValue(raw)) continue;
+        const v = String(raw ?? '').trim();
+        if (!v) continue;
+        out.push({
+          tableId: sub.tableId,
+          fieldId: f.fieldId,
+          rowIndex,
+          label: labelOf(f),
+          value: v,
+          apiId: dupApiIdOf(f.customerLookup),
+        });
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * 批量做外部判重（提交前调用）。
+ *
+ * 🔴 与「表内查重」的关系：**两者都要过**（用户明确选择）。
+ *   本函数只负责外部这一半，调用方把两边的结论**并列**判定 ——
+ *   任何一边说重复 / 无法校验，都阻止写入。
+ *
+ * 🔴 失败必须**显式**返回 failures，绝不吞成「通过」：
+ *   接口挂了却放行，会让人以为校验过了，实际外部根本没核对上；
+ *   而这类漏放出去的重复数据，事后极难追溯（谁也不知道当时接口是不是好的）。
+ *
+ * @param resolveApi 由调用方注入「apiId → 接口」的解析（本模块不直接依赖接口注册表结构）。
+ *   🔴 传入的 id 已是**判重接口 id**（`dupApiId ?? apiId`，见 `collectLibraryDupTargets`），
+ *     因此注入的实现只管按 id 精确解析，**不要在实现里再回落到搜索接口** ——
+ *     那会让「配置者显式选了判重接口、实际却用了搜索接口」这种错无声发生。
+ */
+export async function checkLibraryDuplicates(
+  config: FormPluginConfig,
+  mainValues: FormValues,
+  subValues: Record<string, FormValues[]>,
+  cond: ConditionalState,
+  resolveApi: (apiId?: string) => CustomerApiLike | null,
+  checkOne: (api: CustomerApiLike, value: string) => Promise<{
+    verdict: 'dup' | 'clear' | 'unknown';
+    message: string;
+    reason?: string;
+  }>
+): Promise<LibraryDupResult> {
+  const targets = collectLibraryDupTargets(config, mainValues, subValues, cond);
+  const hits: LibraryDupHit[] = [];
+  const failures: LibraryDupFailure[] = [];
+
+  for (const t of targets) {
+    const api = resolveApi(t.apiId);
+    const r = await checkOne(api as CustomerApiLike, t.value);
+    if (r.verdict === 'dup') {
+      hits.push({
+        tableId: t.tableId,
+        fieldId: t.fieldId,
+        rowIndex: t.rowIndex,
+        label: t.label,
+        value: t.value,
+        message: r.message || '此客户已存在',
+      });
+    } else if (r.verdict === 'unknown') {
+      failures.push({
+        tableId: t.tableId,
+        fieldId: t.fieldId,
+        rowIndex: t.rowIndex,
+        label: t.label,
+        reason: r.reason || '无法判定客户是否已存在',
+      });
+    }
+  }
+  return { hits, failures, checked: targets.length };
 }
