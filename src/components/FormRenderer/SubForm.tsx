@@ -30,6 +30,11 @@ interface Props {
   onFieldBlur?: (fieldId: string, rowIndex: number) => void;
   /** 配置态实时预览：数据驱动控件不加载数据 */
   preview?: boolean;
+  /**
+   * ★ 记录编辑态：透传给引用选项控件，禁止「默认选项失效撤回」误删记录里的既有值。
+   * 编辑态的值来自记录，与配置的默认选项无关（2026-12-25 审计）。
+   */
+  editMode?: boolean;
   /** ★ 全表单值作用域（仅当有字段配置了 formRef 时才下传） */
   formScope?: FormScope | null;
   /**
@@ -66,6 +71,7 @@ function SubFormVertical({
   uniqueState,
   onFieldBlur,
   preview,
+  editMode,
   formScope,
   lockRows,
   allowAddRows,
@@ -86,7 +92,12 @@ function SubFormVertical({
       toast(`最多添加 ${sub.maxRows} 条`, 'warning');
       return;
     }
-    onChange(appendRow(rows, sub.fields));
+    /**
+     * ★ 传入 `formScope`：新增行时主表已填的值就在其中，
+     *   因此「选项来自表单取值」的默认选项**在这一刻是可判的**
+     *   （与「打开表单时不预填」并不矛盾 —— 那时主表还是空的，域为空）。
+     */
+    onChange(appendRow(rows, sub.fields, formScope));
   };
 
   /**
@@ -162,6 +173,7 @@ function SubFormVertical({
                   }
                   uniqueHint={uniqueState?.[`${idx}:${f.fieldId}`]?.detail}
                   preview={preview}
+                  editMode={editMode}
                 />
                 {err && <div className="field-err">{err.message}</div>}
               </div>

@@ -823,6 +823,8 @@ export function RecordDetail({
               cond={cond}
               errors={submitErrors}
               formScope={formScope || undefined}
+              /* 🔴 编辑已有记录：值来自记录本身，禁止「默认选项失效撤回」误清既有值 */
+              editMode
             />
           )}
         </div>
@@ -853,6 +855,8 @@ export function RecordDetail({
                 cond={cond}
                 errors={submitErrors}
                 formScope={formScope || undefined}
+                /* 🔴 编辑已有记录：值来自记录本身，禁止「默认选项失效撤回」误清既有值 */
+                editMode
                 /* 🔴 编辑已有记录：允许增行，但绝不允许删行 */
                 lockRows
                 allowAddRows={allowAddRows}

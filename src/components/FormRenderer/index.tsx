@@ -35,6 +35,7 @@ import {
   resetUserDefaultDone,
 } from '../../utils/userDefault';
 import { loadCurrentUserId } from '../../utils/currentUser';
+import { resolveDefaultValue, formHasAnyDefaultOption, shouldRetractDefault, needsRuntimeDefaultCheck } from '../../utils/defaultOption';
 import {
   FormScope,
   buildFormScope,
@@ -105,13 +106,27 @@ interface Props {
   baseToken?: string;
 }
 
-function initialValues(fields: FormPluginConfig['mainTable']['fields']): FormValues {
+/**
+ * 初始化表单值 = 各字段的默认值。
+ *
+ * 🔴🔴 取值口径**单点**在 `utils/defaultOption.resolveDefaultValue`（2026-12-08）：
+ *   单选字段的 defaultValue 是「默认选项」，必须先校验它是否仍在该字段的选项域内
+ *   （用户选定「失效则忽略、不预填」）。这里若直接读 `field.defaultValue`，
+ *   就会与 `subTableLayout.defaultRowValues` **各写一份**判断 → 必然只改一处。
+ *
+ * ★ 非单选字段（文本/数字/多选…）由 `resolveDefaultValue` 原样返回，行为完全不变。
+ *
+ * @param scope 表单值作用域（仅「表单取值」来源的默认选项需要）：
+ *   主表初始化时传 null（此刻它本身就是空表单，域为空 ⇒ 不预填）；
+ *   子表初始化时同样传 null（主表尚未开始填）；追加子表行时由调用方传入完整域。
+ */
+function initialValues(
+  fields: FormPluginConfig['mainTable']['fields'],
+  scope?: FormScope | null
+): FormValues {
   return fields.reduce<FormValues>((values, field) => {
-    if (field.defaultValue !== undefined) {
-      values[field.fieldId] = Array.isArray(field.defaultValue)
-        ? [...field.defaultValue]
-        : field.defaultValue;
-    }
+    const v = resolveDefaultValue(field, scope);
+    if (v !== undefined) values[field.fieldId] = Array.isArray(v) ? [...v] : v;
     return values;
   }, {});
 }

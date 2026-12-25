@@ -20,6 +20,11 @@ interface Props {
   onFieldBlur?: (fieldId: string) => void;
   /** 配置态实时预览：数据驱动控件不加载数据 */
   preview?: boolean;
+  /**
+   * ★ 记录编辑态：透传给引用选项控件，禁止「默认选项失效撤回」误删记录里的既有值。
+   * 编辑态的值来自记录，与配置的默认选项无关（2026-12-25 审计）。
+   */
+  editMode?: boolean;
   /** ★ 全表单值作用域（仅当有字段配置了 formRef 时才下传） */
   formScope?: FormScope | null;
 }
@@ -45,6 +50,7 @@ export const MainForm = React.memo(function MainForm({
   uniqueState,
   onFieldBlur,
   preview,
+  editMode,
   formScope,
 }: Props) {
   const setField = (fieldId: string, v: unknown) => {
@@ -98,6 +104,7 @@ export const MainForm = React.memo(function MainForm({
           }
           uniqueHint={uniqueState?.[f.fieldId]?.detail}
           preview={preview}
+          editMode={editMode}
         />
         {err && <div className="field-err">{err.message}</div>}
       </div>

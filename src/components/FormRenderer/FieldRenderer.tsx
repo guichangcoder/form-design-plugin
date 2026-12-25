@@ -50,6 +50,12 @@ interface Props {
   /** 配置态实时预览：数据驱动控件（人员/关联/引用选项）不发起任何加载请求 */
   preview?: boolean;
   /**
+   * ★ 记录编辑态（已存在的记录 → 编辑）：透传给引用选项控件，
+   * 用于**禁止「默认选项失效撤回」**。编辑态的值来自记录，与配置的默认选项无关，
+   * 字符串巧合相等时撤回会静默清掉用户的真实数据（2026-12-25 审计）。
+   */
+  editMode?: boolean;
+  /**
    * 横向表格模式：唯一性校验徽标改为「控件下方紧凑小字」。
    * 表格列宽有限，原来的右侧 84px 竖排文字会把列撑爆；hover 时通过 title 显示原因。
    */
@@ -181,6 +187,7 @@ export function FieldRenderer({
   uniqueStatus,
   uniqueHint,
   preview,
+  editMode,
   uniqueCompact,
   compact,
 }: Props) {
@@ -233,6 +240,7 @@ export function FieldRenderer({
           multiple={refVariant === 'multiple'}
           formValues={formValues ?? {}}
           preview={preview}
+          editMode={editMode}
         />
       );
     }

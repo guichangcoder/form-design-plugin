@@ -21,6 +21,8 @@ import {
   SubTableLayout,
 } from '../types';
 import { getOptionRefDependencies } from './optionRef';
+import { resolveDefaultValue } from './defaultOption';
+import type { FormScope } from './formFieldRef';
 import { isFieldRequired, isHiddenField } from './validator';
 
 /** 序号列固定宽度（同时是左侧吸顶列） */
@@ -166,14 +168,23 @@ export function buildSubColumns(
   };
 }
 
-/** 用字段默认值构造一行（与 FormRenderer.initialValues / SubForm.addRow 语义一致） */
-export function defaultRowValues(fields: FieldConfig[]): FormValues {
+/**
+ * 用字段默认值构造一行（与 FormRenderer 的初始化语义一致）。
+ *
+ * 🔴🔴 取值口径**单点**在 `utils/defaultOption.ts` 的 `resolveDefaultValue`（2026-12-08）：
+ *   单选字段的 defaultValue 是「默认选项」，必须校验它是否仍在该字段的选项域内
+ *   （用户选定「失效则忽略、不预填」）。若本函数直接读 `field.defaultValue`，
+ *   就会与主表的同一判断**各写一遍** —— 结果是「主表拦住失效值、子表照样填」，
+ *   而子表恰恰最容易出问题（一次追加 N 行，每行都带一个存不下的值）。
+ *
+ * ★ 非单选字段（文本/数字/多选…）由 `resolveDefaultValue` 原样返回，行为完全不变。
+ *
+ * @param scope 表单值作用域（仅「表单取值」来源的默认选项需要；未构建时传 null）
+ */
+export function defaultRowValues(fields: FieldConfig[], scope?: FormScope | null): FormValues {
   return fields.reduce<FormValues>((values, field) => {
-    if (field.defaultValue !== undefined) {
-      values[field.fieldId] = Array.isArray(field.defaultValue)
-        ? [...(field.defaultValue as unknown[])]
-        : field.defaultValue;
-    }
+    const v = resolveDefaultValue(field, scope);
+    if (v !== undefined) values[field.fieldId] = Array.isArray(v) ? [...v] : v;
     return values;
   }, {});
 }
@@ -215,9 +226,19 @@ export function removeRowAt(rows: FormValues[], rowIndex: number): FormValues[] 
   return rows.filter((_, i) => i !== rowIndex);
 }
 
-/** 追加一行（字段默认值填充） */
-export function appendRow(rows: FormValues[], fields: FieldConfig[]): FormValues[] {
-  return [...rows, defaultRowValues(fields)];
+/**
+ * 追加一行（字段默认值填充）。
+ *
+ * @param scope 表单值作用域：新增行时**主表已填的值就在其中**，因此
+ *   「选项来自表单取值」的默认选项在这一刻是**可判**的（不是打开表单时的空域），
+ *   这正是「新增行也能带默认选项」与「打开表单不预填」能够共存的原因。
+ */
+export function appendRow(
+  rows: FormValues[],
+  fields: FieldConfig[],
+  scope?: FormScope | null
+): FormValues[] {
+  return [...rows, defaultRowValues(fields, scope)];
 }
 
 /** 是否还能继续添加行（受 maxRows 约束；未配置 maxRows 则不限制） */

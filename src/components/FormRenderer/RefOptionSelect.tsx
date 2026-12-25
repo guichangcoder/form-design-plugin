@@ -3,6 +3,7 @@ import { Select, Typography } from '@douyinfe/semi-ui';
 import { getBaseToken, onAppChange } from '../../services/appContext';
 import { FieldConfig, FormValues } from '../../types';
 import { hasOptionRef, conditionSpecOf } from '../../utils/optionRef';
+import { shouldRetractDefault, defaultOptionOf } from '../../utils/defaultOption';
 import { stringifyCellValue, extractOptionTexts } from '../../utils/cellText';
 import { classifySdkError, ClassifiedError } from '../../utils/permError';
 import { explainRefReadFailure } from '../../utils/scopeCheck';
@@ -25,6 +26,20 @@ interface Props {
   multiple?: boolean;
   formValues: FormValues;
   preview?: boolean;
+  /**
+   * ★ 记录编辑态（`RecordDetail` 进入编辑时为 true）。
+   *
+   * 🔴🔴 存在的唯一理由：**阻止「默认选项失效撤回」误删记录里的既有值**（2026-12-25 审计）。
+   *   初始化预填只发生在**新建表单**；编辑态的值来自**已存在的记录**，
+   *   与「配置的默认选项」在语义上毫无关系。
+   *   而撤回的触发条件是「当前值 === 配置的默认值」，两者一旦字符串巧合相等
+   *   （例如配置默认「进行中」，某条老记录的状态也是「进行中」而该选项后来被改名），
+   *   就会把这条记录的真实值**静默清空**，用户保存后数据就真的没了。
+   *   ⇒ 编辑态一律不撤回 —— 宁可留一个他原本就存着的值，也不能替用户删数据。
+   *
+   * 缺省（undefined）= 新建表单，行为不变。
+   */
+  editMode?: boolean;
 }
 
 /**
@@ -53,6 +68,7 @@ export function RefOptionSelect({
   multiple,
   formValues,
   preview,
+  editMode,
 }: Props) {
   const ref = field.optionRef;
   const refOk = hasOptionRef(field);
@@ -171,6 +187,31 @@ export function RefOptionSelect({
         setMeta(res);
         setValues(res.values);
         setDone(true);
+        /**
+         * ★★ 单选「默认选项」的运行时候复核（2026-12-08）。
+         *
+         * 为什么复核必须放在这里、而不是初始化时同步做：
+         *   本字段的选项来自**源数据表**，初始化那一刻根本还不知道域里有什么，
+         *   而且是「展开下拉才枚举」（上面的 `opened` 门控）。
+         *   为校验一个默认值而在打开表单时就预枚举，会让首屏多一次全表扫描、
+         *   且在预览模式下直接违反「零请求」铁律。
+         *   ⇒ 所以默认值在初始化时**乐观预填**，等这里真正拿到枚举结果再复核，
+         *     不在域内就撤回（用户选定「失效则忽略、不预填」）。
+         *
+         * 🔴 撤回的**触发条件极窄**（判定全在纯函数 `shouldRetractDefault` 里）：
+         *   ① 枚举必须 complete 且无 error —— 「没读到」不等于「不存在」，
+         *      不完整的枚举下撤回等于误删合法默认值；
+         *   ② 当前值必须**恰好等于**该字段配置的默认值 —— 只清我们自己填进去的那个值，
+         *      用户手选的值一律不动（他也选不出一个不在候选里的值）。
+         */
+        if (
+          !editMode &&
+          shouldRetractDefault(field, res.values, res.complete, !!res.error) &&
+          !multiple &&
+          value === defaultOptionOf(field)
+        ) {
+          onChange(undefined);
+        }
         // 🔴 枚举「跑完但失败」必须显式报出来。
         //   enumerateRefOptions 内部把读取异常 catch 成了 { values: [], error }，
         //   所以失败不会走 .catch 分支；若这里不处理 res.error，界面就只剩

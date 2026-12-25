@@ -4,10 +4,11 @@ import { FIELD_TYPE_LABEL } from '../../utils/fieldMapper';
 import { FieldTypeIcon } from '../../utils/fieldTypeIcons';
 import { describeOffset } from '../../utils/dateCalc';
 import { Button, Input, Switch, Typography } from '@douyinfe/semi-ui';
-import { IconSearch, IconLink, IconCalendar, IconLayers, IconMember, IconApartment } from '@douyinfe/semi-icons';
+import { IconSearch, IconLink, IconCalendar, IconLayers, IconMember, IconApartment, IconCheckList } from '@douyinfe/semi-icons';
 import {
   advancedEntryOptionsFor,
   canConfigCustomerLookup,
+  canConfigDefaultOptionEntry,
   canConfigFormRef,
   canConfigOptionRef,
   canUniqueCheckType as canUniqueCheck,
@@ -17,11 +18,13 @@ import {
   applyDupMode,
   dupModeOf,
 } from '../../utils/configEntry';
+import { defaultOptionOf } from '../../utils/defaultOption';
 import { OptionRefEditor } from './OptionRefEditor';
 import { DateAutoFillEditor } from './DateAutoFillEditor';
 import { FormRefEditor, RefBlockOption } from './FormRefEditor';
 import { PersonRefEditor } from './PersonRefEditor';
 import { CustomerLookupEditor } from './CustomerLookupEditor';
+import { DefaultOptionEditor } from './DefaultOptionEditor';
 
 interface Props {
   fields: FieldConfig[];
@@ -71,6 +74,8 @@ export function FieldConfigList({ fields, onChange, currentTableId, otherBlocks,
   const [personRefEditIndex, setPersonRefEditIndex] = useState<number | null>(null);
   // 客户档案录入编辑器：正在编辑的字段索引（null = 关闭）
   const [customerEditIndex, setCustomerEditIndex] = useState<number | null>(null);
+  // 默认选项编辑器：正在编辑的字段索引（null = 关闭）
+  const [defaultOptEditIndex, setDefaultOptEditIndex] = useState<number | null>(null);
 
   /** 是否可用「表单取值」：调用方提供了其它区块候选（旧调用方不传 → 入口不出现，零变化） */
   const formRefAvailable = (otherBlocks?.length ?? 0) > 0;
@@ -302,6 +307,18 @@ export function FieldConfigList({ fields, onChange, currentTableId, otherBlocks,
                     {f.personRef ? '已启用名册引用' : '人员名册引用…'}
                   </Button>
                 )}
+                {canConfigDefaultOptionEntry(f) && (
+                  <Button
+                    size="small"
+                    theme="borderless"
+                    type={defaultOptionOf(f) ? 'primary' : 'tertiary'}
+                    icon={<IconCheckList />}
+                    onClick={() => setDefaultOptEditIndex(idx)}
+                    title="打开表单时该单选字段预先选中这个选项；用户仍可改选。若该选项后来被改名/删除，则不预填"
+                  >
+                    {defaultOptionOf(f) ? `默认 ${defaultOptionOf(f)}` : '默认选项…'}
+                  </Button>
+                )}
                 {canConfigCustomerLookup(f) && (
                   <Button
                     size="small"
@@ -394,6 +411,23 @@ export function FieldConfigList({ fields, onChange, currentTableId, otherBlocks,
              */
             update(customerEditIndex, { ...(patch ?? {}), customerLookup });
             setCustomerEditIndex(null);
+          }}
+        />
+      )}
+      {defaultOptEditIndex !== null && fields[defaultOptEditIndex] && (
+        <DefaultOptionEditor
+          visible
+          field={fields[defaultOptEditIndex]}
+          onCancel={() => setDefaultOptEditIndex(null)}
+          onSave={(defaultOption: string | undefined) => {
+            /**
+             * 🔴 明确指出「清空 = 不设默认选项」：传 `undefined` 会被浅合并保留成
+             *   `defaultValue: undefined`。序列化侧（configSize）按「缺省值不落盘」剥离它，
+             *   运行时 `resolveDefaultValue` 也把 undefined 当「没配」——两条链路一致，
+             *   不会留下幽灵值。
+             */
+            update(defaultOptEditIndex, { defaultValue: defaultOption });
+            setDefaultOptEditIndex(null);
           }}
         />
       )}

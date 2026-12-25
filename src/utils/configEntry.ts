@@ -23,6 +23,7 @@ import { FieldConfig, UNIQUE_CHECKABLE_TYPES, type CustomerLookupConfig } from '
 import { hasOptionRef } from './optionRef';
 import { hasFormRef } from './formFieldRef';
 import { hasCustomerLookup } from './customerLookup';
+import { canConfigDefaultOption } from './defaultOption';
 
 /** 字段类型是否为选择类（单选 / 多选） */
 export function isSelectFieldType(t: FieldType | undefined): boolean {
@@ -123,6 +124,18 @@ export function canConfigFormRef(f: FieldConfig): boolean {
 }
 
 /**
+ * 该字段是否应出现「默认选项」配置入口（仅单选）。
+ *
+ * ★ 判定**单点**在 `utils/defaultOption.canConfigDefaultOption`，此处只做转发 ——
+ *   为什么转发而不在此重写一遍：`hasAnyAdvancedEntry`（整块守门）与
+ *   `FieldConfigList`（按钮）必须与运行时（初始化预填）用**同一条**判定，
+ *   任何一处各写一套都会出现「按钮看得见、运行时却不当它是单选」的错配。
+ */
+export function canConfigDefaultOptionEntry(f: FieldConfig): boolean {
+  return canConfigDefaultOption(f);
+}
+
+/**
  * 高级配置区（整块）是否应渲染。任一子项可用就渲染 ——
  * 漏掉这里的判断会让「已配过配置的字段」整块消失。
  *
@@ -139,6 +152,7 @@ export function hasAnyAdvancedEntry(
     canConfigOptionRef(f) ||
     canConfigFormRef(f) ||
     canConfigCustomerLookup(f) ||
+    canConfigDefaultOptionEntry(f) ||
     opts.userField
   );
 }

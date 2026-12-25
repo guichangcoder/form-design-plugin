@@ -11904,6 +11904,337 @@ async function run() {
 
   }
 
+  // ========================================================================
+  // ㉒ 单选字段「默认选项」（2026-12-08）
+  //
+  // 需求原文：
+  //   「插件表单中增加新功能：单选字段录入时，后台可选择配置 默认选项」
+  //   （AskUserQuestion 拍板）① 仅单选字段；② 三种选项来源都支持；
+  //   ③ 配置的默认选项失效时「忽略、不预填」。
+  //
+  // ★ 关键事实：`FieldConfig.defaultValue` 的管道**早就通了**
+  //   （types → configSize.KEEP_FIELDS → untrimField → initialValues/defaultRowValues），
+  //   只是从来没有界面能写它。所以本组要证的不是「新存储生效」，而是：
+  //     ① 新增的纯函数按来源正确判定「要不要预填」；
+  //     ② 非单选字段的 defaultValue 行为**完全不变**（存量回归）；
+  //     ③ 主表与子表用的是**同一条**取值口径（不是各写一份）；
+  //     ④ optionRef 只在枚举完整后复核、且只撤回「恰好等于默认值」的那个值。
+  // ========================================================================
+  {
+    const fsp22 = await import('node:fs/promises');
+    const strip22 = (src) =>
+      src.replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/(^|\s)\/\/[^\n]*/g, '$1');
+    const read22 = async (rel) =>
+      strip22(await fsp22.readFile(new URL(rel, import.meta.url), 'utf8'));
+    const sl22 = (src, anchor, len = 1600) => {
+      const i = src.indexOf(anchor);
+      return i < 0 ? '' : src.slice(i, i + len);
+    };
+
+    const do22 = await import('../src/utils/defaultOption.ts');
+
+    // ——— A. defaultOptionOf：值域铁律（C1 只认选项名，非字符串一律当没配） ———
+    {
+      check('F54ad ★★★★★ defaultOptionOf 读出选项名',
+        do22.defaultOptionOf({ fieldId: 'f', defaultValue: '已确认' }) === '已确认', null);
+      check('F54ad ★★★★★ defaultOptionOf 数组（多选形态）一律当没配',
+        do22.defaultOptionOf({ fieldId: 'f', defaultValue: ['a', 'b'] }) === undefined,
+        do22.defaultOptionOf({ fieldId: 'f', defaultValue: ['a', 'b'] }));
+      check('F54ad ★★★★★ defaultOptionOf 对象（{id} 形态）一律当没配',
+        do22.defaultOptionOf({ fieldId: 'f', defaultValue: { id: 'optX' } }) === undefined,
+        do22.defaultOptionOf({ fieldId: 'f', defaultValue: { id: 'optX' } }));
+      check('F54ad ★★★★ defaultOptionOf 空串/纯空白当没配',
+        do22.defaultOptionOf({ fieldId: 'f', defaultValue: '   ' }) === undefined, null);
+      check('F54ad ★★★★ defaultOptionOf 未配置当没配（不抛）',
+        do22.defaultOptionOf({ fieldId: 'f' }) === undefined &&
+          do22.defaultOptionOf(null) === undefined, null);
+    }
+
+    // ——— B. canConfigDefaultOption：只单选；类型缺失时靠既有配置兜底 ———
+    {
+      check('F54ad ★★★★★ canConfigDefaultOption 单选返回 true',
+        do22.canConfigDefaultOption({ fieldId: 'f', fieldType: FieldType.SingleSelect }) === true, null);
+      check('F54ad ★★★★★ canConfigDefaultOption 多选返回 false（用户选定仅单选）',
+        do22.canConfigDefaultOption({ fieldId: 'f', fieldType: FieldType.MultiSelect }) === false, null);
+      check('F54ad ★★★★★ canConfigDefaultOption 文本返回 false',
+        do22.canConfigDefaultOption({ fieldId: 'f', fieldType: FieldType.Text }) === false, null);
+      /**
+       * 🔴🔴 这两条来自 2026-12-25 审计发现的**真实缺陷**（已修）：
+       *   最初 `canConfigDefaultOption` 在 `fieldType` 缺失时用「已配过 defaultValue」
+       *   当兜底依据 —— 但 `defaultValue` 是**所有类型共用**的字段（文本/数字/日期都有），
+       *   于是**类型被剥离的文本字段**会冒出「默认选项」按钮（单选专属功能串到文本上）。
+       *   正确兜底只能靠**选择类专属信号**：options / optionRef / formRef。
+       */
+      check('F54ad ★★★★★ ★审计·文本字段类型被剥离且有 defaultValue → 绝不显示「默认选项」入口（单选功能不得串到文本上）',
+        do22.canConfigDefaultOption({ fieldId: 't', defaultValue: '张三' }) === false, null);
+      check('F54ad ★★★★★ ★审计·单选字段类型被剥离但有 options → 入口必须保留（靠选择类专属信号反推）',
+        do22.canConfigDefaultOption({
+          fieldId: 's', defaultValue: 'A', options: [{ id: '1', name: 'A' }],
+        }) === true, null);
+      check('F54ad ★★★★★ ★审计·类型被剥离 + options + **数组**默认值 → 是多选，不给单选入口',
+        do22.canConfigDefaultOption({
+          fieldId: 'm', defaultValue: ['A'], options: [{ id: '1', name: 'A' }],
+        }) === false, null);
+      check('F54ad ★★★★★ ★审计·类型被剥离的文本字段，其 defaultValue 仍原样注入（入口不显示 ≠ 功能被破坏）',
+        do22.resolveDefaultValue({ fieldId: 't', defaultValue: '张三' }) === '张三', null);      check('F54ad ★★★★ canConfigDefaultOption 类型缺失且未配 → false',
+        do22.canConfigDefaultOption({ fieldId: 'f' }) === false, null);
+    }
+
+    // ——— C. resolveDefaultValue：★★ 存量回归（非单选字段行为必须完全不变） ———
+    {
+      const txt = { fieldId: 't', fieldType: FieldType.Text, defaultValue: 'v1' };
+      check('F54ad ★★★★★ 文本字段默认值原样保留（不被选项域校验误伤）',
+        do22.resolveDefaultValue(txt) === 'v1', do22.resolveDefaultValue(txt));
+
+      const num = { fieldId: 'n', fieldType: FieldType.Number, defaultValue: 7 };
+      check('F54ad ★★★★★ 数字字段默认值原样保留',
+        do22.resolveDefaultValue(num) === 7, do22.resolveDefaultValue(num));
+
+      const multi = { fieldId: 'm', fieldType: FieldType.MultiSelect, defaultValue: ['a'] };
+      check('F54ad ★★★★★ 多选字段数组默认值原样保留（不套单选校验）',
+        Array.isArray(do22.resolveDefaultValue(multi)), do22.resolveDefaultValue(multi));
+
+      const txtNoOpts = { fieldId: 't2', fieldType: FieldType.Text, defaultValue: 'x' };
+      check('F54ad ★★★★★ 文本字段即使 options 为空也不判失效（这是最容易被写错的一条）',
+        do22.resolveDefaultValue(txtNoOpts) === 'x', do22.resolveDefaultValue(txtNoOpts));
+
+      check('F54ad ★★★★ 未配置默认值 → undefined',
+        do22.resolveDefaultValue({ fieldId: 'f', fieldType: FieldType.Text }) === undefined, null);
+    }
+
+    // ——— D. static 来源：在域内才预填（用户选定「失效则忽略」） ———
+    {
+      const opts = [{ id: 'o1', name: '进行中' }, { id: 'o2', name: '已完成' }];
+      const inDom = {
+        fieldId: 's', fieldType: FieldType.SingleSelect,
+        options: opts, defaultValue: '已完成',
+      };
+      const outDom = {
+        fieldId: 's', fieldType: FieldType.SingleSelect,
+        options: opts, defaultValue: '已归档', // 选项被改名/删除后的残留
+      };
+      check('F54ad ★★★★★ 单选 static：默认值在域内 → 预填',
+        do22.resolveDefaultValue(inDom) === '已完成', do22.resolveDefaultValue(inDom));
+      check('F54ad ★★★★★ 单选 static：默认值已失效 → 不预填（绝不填一个存不下的值）',
+        do22.resolveDefaultValue(outDom) === undefined, do22.resolveDefaultValue(outDom));
+      check('F54ad ★★★★★ 单选 static：选项域为空 → 不预填',
+        do22.resolveDefaultValue({
+          fieldId: 's', fieldType: FieldType.SingleSelect, options: [], defaultValue: 'A',
+        }) === undefined, null);
+      check('F54ad ★★★★ 单选 static：默认值非字符串 → 不预填',
+        do22.resolveDefaultValue({
+          fieldId: 's', fieldType: FieldType.SingleSelect, options: opts, defaultValue: ['进行中'],
+        }) === undefined, null);
+      // 直接调用判定函数，证明「预填」与「判定」同源
+      check('F54ad ★★★★★ isDefaultOptionInDomain 与 resolveDefaultValue 口径一致',
+        do22.isDefaultOptionInDomain(inDom) === true &&
+          do22.isDefaultOptionInDomain(outDom) === false, null);
+    }
+
+    // ——— E. optionRef 来源：同步判不了 → 乐观放行（不预加载、不误杀） ———
+    {
+      const optRefField = {
+        fieldId: 'r', fieldType: FieldType.SingleSelect,
+        optionRef: { tableId: 'tbl1', fieldId: 'fld1', conditions: [] },
+        defaultValue: '任意值',
+      };
+      check('F54ad ★★★★★ 单选 optionRef：同步阶段一律放行（判定要读服务端，此刻读不到）',
+        do22.resolveDefaultValue(optRefField) === '任意值', do22.resolveDefaultValue(optRefField));
+      check('F54ad ★★★★★ 单选 optionRef：标记为「需要运行时复核」',
+        do22.needsRuntimeDefaultCheck(optRefField) === true, null);
+      check('F54ad ★★★★★ 同步可判的 static 来源**不**进运行时复核清单（不做无谓工作）',
+        do22.needsRuntimeDefaultCheck({
+          fieldId: 's', fieldType: FieldType.SingleSelect, options: [], defaultValue: 'A',
+        }) === false, null);
+    }
+
+    // ——— F. shouldRetractDefault：撤回条件必须极窄（误撤 = 静默废掉用户的配置） ———
+    {
+      const f = {
+        fieldId: 'r', fieldType: FieldType.SingleSelect,
+        optionRef: { tableId: 'tbl1', fieldId: 'fld1', conditions: [] },
+        defaultValue: '华东',
+      };
+      check('F54ad ★★★★★ 枚举完整且不含默认值 → 撤回',
+        do22.shouldRetractDefault(f, ['华南', '华北'], true, false) === true, null);
+      check('F54ad ★★★★★ 枚举完整且含默认值 → 不撤回',
+        do22.shouldRetractDefault(f, ['华东', '华南'], true, false) === false, null);
+      check('F54ad ★★★★★ 枚举**不完整** → 绝不撤回（「没扫到」≠「不存在」，典型误伤）',
+        do22.shouldRetractDefault(f, ['华南'], false, false) === false, null);
+      check('F54ad ★★★★★ 枚举报错 → 绝不撤回（读不到不等于没有）',
+        do22.shouldRetractDefault(f, [], true, true) === false, null);
+      check('F54ad ★★★★★ 枚举完整但**空集** → 撤回（源表确实一个值都没有）',
+        do22.shouldRetractDefault(f, [], true, false) === true, null);
+      check('F54ad ★★★★★ static 来源不走撤回（同步阶段已判完，再撤会重复）',
+        do22.shouldRetractDefault(
+          { fieldId: 's', fieldType: FieldType.SingleSelect, options: [], defaultValue: 'A' },
+          [], true, false
+        ) === false, null);
+      check('F54ad ★★★★ 未配置默认值 → 不撤回',
+        do22.shouldRetractDefault(
+          { fieldId: 'r', fieldType: FieldType.SingleSelect,
+            optionRef: { tableId: 't', fieldId: 'f', conditions: [] } },
+          [], true, false
+        ) === false, null);
+    }
+
+    // ——— G. formRef 来源：作用域缺失时**不预填**（与 optionRef 相反，缘由不同） ———
+    {
+      const f = {
+        fieldId: 'x', fieldType: FieldType.SingleSelect,
+        formRef: { sourceTableId: 'tblMain', sourceFieldId: 'fldProv' },
+        defaultValue: '浙江',
+      };
+      check('F54ad ★★★★★ 单选 formRef：作用域未构建 → 不预填（此刻域真的为空，不是「还没加载」）',
+        do22.resolveDefaultValue(f, null) === undefined, do22.resolveDefaultValue(f, null));
+      const scope = {
+        mainTableId: 'tblMain',
+        mainValues: { fldProv: '浙江' },
+        subValues: {},
+        subTables: [],
+      };
+      check('F54ad ★★★★★ 单选 formRef：作用域已就绪且值在域内 → 预填（子表新增行的典型场景）',
+        do22.resolveDefaultValue(f, scope) === '浙江', do22.resolveDefaultValue(f, scope));
+      const scope2 = { ...scope, mainValues: { fldProv: '江苏' } };
+      check('F54ad ★★★★★ 单选 formRef：作用域已就绪但值不在域内 → 不预填',
+        do22.resolveDefaultValue(f, scope2) === undefined, do22.resolveDefaultValue(f, scope2));
+    }
+
+    // ——— H. formHasAnyDefaultOption：零破坏守门 ———
+    {
+      check('F54ad ★★★★ 无默认值 → false（渲染侧完全不跑复核 effect）',
+        do22.formHasAnyDefaultOption([{ fieldId: 'a' }], [{ fields: [{ fieldId: 'b' }] }]) === false, null);
+      check('F54ad ★★★★ 子表有默认值 → true',
+        do22.formHasAnyDefaultOption([{ fieldId: 'a' }],
+          [{ fields: [{ fieldId: 'b', defaultValue: 'x' }] }]) === true, null);
+    }
+
+    // ——— I. ★★ 源码接线：主表与子表走**同一条**取值口径（禁止各写一份） ———
+    {
+      const fr22 = await read22('../src/components/FormRenderer/index.tsx');
+      const stl22 = await read22('../src/utils/subTableLayout.ts');
+
+      const segInit = sl22(fr22, 'function initialValues(', 900);
+      check('F54ad ★★★★★ FormRenderer.initialValues 改用 resolveDefaultValue（不再裸读 field.defaultValue）',
+        /resolveDefaultValue\(field/.test(segInit) && !/field\.defaultValue/.test(segInit),
+        segInit.slice(0, 300));
+
+      const segRow = sl22(stl22, 'export function defaultRowValues(', 700);
+      check('F54ad ★★★★★ subTableLayout.defaultRowValues 同样改用 resolveDefaultValue（与主表同源）',
+        /resolveDefaultValue\(field/.test(segRow) && !/field\.defaultValue/.test(segRow),
+        segRow.slice(0, 300));
+
+      // 违规清单扫描：全仓不得再有「裸读 field.defaultValue 注入表单值」的写法
+      {
+        const files = [
+          ['../src/components/FormRenderer/index.tsx', fr22],
+          ['../src/utils/subTableLayout.ts', stl22],
+        ];
+        const bad = files.filter(([, src]) => /values\[[^\]]*\]\s*=\s*[^;]*field\.defaultValue/.test(src))
+          .map(([p]) => p);
+        check('F54ad ★★★★★ 违规清单为空：没有任何注入点仍在裸读 field.defaultValue',
+          bad.length === 0, bad);
+      }
+
+      const segAppend = sl22(stl22, 'export function appendRow(', 400);
+      check('F54ad ★★★★★ appendRow 支持传入 formScope（新增行时「表单取值」来源可判）',
+        /scope\?: FormScope \| null/.test(segAppend) &&
+          /defaultRowValues\(fields, scope\)/.test(segAppend),
+        segAppend.slice(0, 300));
+
+      const subForm22 = await read22('../src/components/FormRenderer/SubForm.tsx');
+      const subTable22 = await read22('../src/components/FormRenderer/SubFormTable.tsx');
+      check('F54ad ★★★★★ SubForm.addRow 传入 formScope',
+        /appendRow\(rows, sub\.fields, formScope\)/.test(subForm22), null);
+      check('F54ad ★★★★★ SubFormTable.addRow 传入 formScope（两种展现形式同源）',
+        /appendRow\(rows, sub\.fields, formScope\)/.test(subTable22), null);
+    }
+
+    // ——— J. ★★ optionRef 撤回接线：在枚举完成处复核，且只撤「恰好等于默认值」的当前值 ———
+    {
+      const ros22 = await read22('../src/components/FormRenderer/RefOptionSelect.tsx');
+      const seg = sl22(ros22, 'h.promise', 3000);
+      check('F54ad ★★★★★ RefOptionSelect 在枚举完成处调用 shouldRetractDefault',
+        /shouldRetractDefault\(/.test(seg), seg.slice(0, 260));
+      check('F54ad ★★★★★ 撤回只针对「当前值恰好等于配置的默认值」（用户手选的值一律不动）',
+        /value === defaultOptionOf\(field\)/.test(seg), seg.slice(0, 260));
+      check('F54ad ★★★★★ 撤回只对单选生效（multiple 时不撤）',
+        /!multiple/.test(seg), null);
+      check('F54ad ★★★★ RefOptionSelect 已导入 defaultOptionOf / shouldRetractDefault',
+        /shouldRetractDefault/.test(ros22) && /defaultOptionOf/.test(ros22), null);
+
+      /**
+       * ★★★ 审计修复（2026-12-25）：**编辑态绝不撤回**。
+       *   撤回条件是「当前值 === 配置的默认值」，两者字符串巧合相等时（配置默认「进行中」，
+       *   某条老记录的状态也是「进行中」而该选项后被改名）会把记录的**真实值静默清空**。
+       *   编辑态的值来自记录、与配置无关 ⇒ 必须整条禁掉。
+       */
+      check('F54ad ★★★★★ ★审计·RefOptionSelect 撤回逻辑被 editMode 守住（编辑已有记录绝不清理既有值）',
+        /!editMode\s*&&\s*\n?\s*shouldRetractDefault\(/.test(seg), seg.slice(0, 420));
+      check('F54ad ★★★★★ ★审计·FieldRenderer 把 editMode 透传给 RefOptionSelect',
+        /editMode=\{editMode\}/.test(sl22(await read22('../src/components/FormRenderer/FieldRenderer.tsx'), '<RefOptionSelect', 700)), null);
+
+      // 透传链必须**三处**都通（MainForm / SubForm / SubFormTable）——漏一处即编辑态失效
+      {
+        const chainFiles = [
+          '../src/components/FormRenderer/MainForm.tsx',
+          '../src/components/FormRenderer/SubForm.tsx',
+          '../src/components/FormRenderer/SubFormTable.tsx',
+        ];
+        const bad = [];
+        for (const rel of chainFiles) {
+          const src = await read22(rel);
+          const hasDecl = /editMode\?: boolean;/.test(src);
+          const hasPass = /editMode=\{editMode\}/.test(src);
+          if (!hasDecl || !hasPass) bad.push(rel);
+        }
+        check('F54ad ★★★★★ ★审计·editMode 在 MainForm/SubForm/SubFormTable 三处都声明并透传（违规清单为空）',
+          bad.length === 0, bad);
+      }
+
+      const rd22 = await read22('../src/components/RecordEdit/RecordDetail.tsx');
+      check('F54ad ★★★★★ ★审计·RecordDetail（编辑已有记录）给 MainForm 与 SubForm 都传了 editMode',
+        (rd22.match(/editMode\b(?!\?)/g) ?? []).length >= 2, rd22.slice(0, 200));
+    }
+
+    // ——— K. 配置面板接线：入口存在、整块守门已登记、弹窗只写 defaultValue ———
+    {
+      const ce22 = await read22('../src/utils/configEntry.ts');
+      const fcl22 = await read22('../src/components/ConfigPanel/FieldConfigList.tsx');
+      const doe22 = await read22('../src/components/ConfigPanel/DefaultOptionEditor.tsx');
+
+      const segGuard = sl22(ce22, 'export function hasAnyAdvancedEntry(', 600);
+      check('F54ad ★★★★★ hasAnyAdvancedEntry 已登记默认选项入口（漏登记 = 整块高级区不渲染 → 按钮永远看不见）',
+        /canConfigDefaultOptionEntry\(f\)/.test(segGuard), segGuard.slice(0, 300));
+
+      check('F54ad ★★★★★ FieldConfigList 渲染「默认选项」按钮（走 canConfigDefaultOptionEntry 守门）',
+        /canConfigDefaultOptionEntry\(f\)/.test(fcl22), null);
+      check('F54ad ★★★★★ FieldConfigList 已挂载 DefaultOptionEditor 弹窗',
+        /<DefaultOptionEditor/.test(fcl22), null);
+      check('F54ad ★★★★★ 弹窗保存只写 defaultValue（不新增配置键）',
+        /update\(defaultOptEditIndex, \{ defaultValue:/.test(fcl22), null);
+
+      check('F54ad ★★★★ DefaultOptionEditor 用 allowCreate（既可从候选里选，也能手打）',
+        /allowCreate/.test(doe22), null);
+      check('F54ad ★★★★★ DefaultOptionEditor 配置期只拦同步可判的 static 来源（optionRef/formRef 交给运行时）',
+        /mode === 'static'/.test(doe22), null);
+      check('F54ad ★★★★ DefaultOptionEditor 不在配置期发请求取候选（无 SDK 调用）',
+        !/getTableMetaList|getFieldMetaList|enumerateRefOptions/.test(doe22), null);
+    }
+
+    // ——— L. 持久化登记：defaultValue 已在白名单且可回填（A7 要求） ———
+    {
+      const cs22 = await read22('../src/services/configSize.ts');
+      const segKeep = sl22(cs22, 'const KEEP_FIELDS', 2000);
+      check('F54ad ★★★★★ configSize.KEEP_FIELDS 含 defaultValue（用户决策，必须落盘）',
+        /'defaultValue'/.test(segKeep), null);
+      // ⚠️ 锚点用 `function untrimField(`（它**不是** export，写成 `export function` 会切到空串 → 断言恒 false）
+      const segUntrim = sl22(cs22, 'function untrimField(', 1800);
+      check('F54ad ★★★★★ untrimField 回填 defaultValue（剥离必须与还原成对）',
+        /defaultValue:\s*stub\.defaultValue/.test(segUntrim), null);
+    }
+  }
+
   const failed = results.filter((r) => !r.pass);
   log(`\n=== ${results.length - failed.length}/${results.length} 通过 ===`);
   if (failed.length) process.exit(1);
